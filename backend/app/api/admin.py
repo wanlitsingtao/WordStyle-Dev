@@ -10,11 +10,29 @@ from app.core.database import get_db
 from app.models import SystemConfig, User, ConversionTask
 from pydantic import BaseModel
 from typing import Optional
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# [2026-11-26] 全系统时间统一为固定北京时间（软件只面向国内用户）。后端是独立
+# 进程，不能依赖项目根的 user_tz，这里用内置 +08:00 常量；与前端 format_local()
+# 的口径完全一致。⚠️ 只在把 datetime 格式化成「给人看的裸串」时用，DB 里
+# timestamptz 仍存 UTC 绝对时刻，不需要迁移。
+_BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+def _beijing_str(dt, fmt='%Y-%m-%d %H:%M:%S') -> str:
+    """把 datetime 格式化成北京时间裸串：aware 值换算到 +08:00，naive 值原样。"""
+    if dt is None:
+        return ''
+    try:
+        if getattr(dt, 'tzinfo', None) is not None:
+            dt = dt.astimezone(_BEIJING_TZ)
+        return dt.strftime(fmt)
+    except Exception:
+        return ''
 
 # ==================== [IDENTITY v2] 历史账号认领 ====================
 # 说明：后端（backend/）是独立部署单元，不引入仓库根目录的 identity.py，
@@ -227,7 +245,9 @@ def get_user_by_id(
         conversion_history = []
         for task in tasks:
             conversion_history.append({
-                'time': task.completed_at.strftime('%Y-%m-%d %H:%M:%S') if task.completed_at else task.created_at.strftime('%Y-%m-%d %H:%M:%S'),
+                # [2026-11-26] conversion_history.time 是给人看的裸串，参与日界 [:10]
+                # 比较且前端 format_local() 对裸串原样显示；必须在后端就转成北京时间。
+                'time': _beijing_str(task.completed_at or task.created_at),
                 'files': 1,  # 每个任务对应一个文件
                 'success': 1 if task.status == 'COMPLETED' else 0,
                 'failed': 0 if task.status == 'COMPLETED' else 1,

@@ -17,7 +17,7 @@ import hashlib
 import requests
 from pathlib import Path
 from typing import Dict, List, Optional, Any
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 # 配置日志
 logger = logging.getLogger(__name__)
@@ -25,6 +25,43 @@ logger = logging.getLogger(__name__)
 # 导入配置
 sys.path.insert(0, os.path.dirname(__file__))
 from config import DATA_SOURCE, DATABASE_URL, BACKEND_URL, USER_DATA_FILE, TASKS_DB_FILE
+
+
+# ==================== 统一时间口径（固定北京时间 UTC+08:00）====================
+# [2026-11-26] 软件只面向国内用户，全系统时间固定北京时间。user_tz 采用**函数内
+# 延迟导入**：本模块在精简沙箱里可能没有 user_tz，顶层导入会让整条数据访问层
+# import 失败；降级分支同样用内置 +08:00，绝不退回服务器本地时间（云端是 UTC）。
+def _beijing_now():
+    try:
+        from user_tz import now_local
+        return now_local()
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=8)))
+
+
+def _beijing_iso() -> str:
+    """当前北京时间的 ISO 串（带 +08:00），用于 JSON 里的 created_at / last_login。"""
+    return _beijing_now().isoformat()
+
+
+def _beijing_today_str() -> str:
+    """北京时间的今天（YYYY-MM-DD），用于每日免费额度日界。"""
+    return _beijing_now().strftime('%Y-%m-%d')
+
+
+def _beijing_date_of(value) -> str:
+    """把数据库读出的时间（可能是 aware UTC / 裸串）换算成北京时间日期串。"""
+    if value is None:
+        return ''
+    try:
+        if isinstance(value, datetime):
+            if value.tzinfo is None:
+                return value.strftime('%Y-%m-%d')
+            return value.astimezone(timezone(timedelta(hours=8))).strftime('%Y-%m-%d')
+        from user_tz import format_local
+        return format_local(value, '%Y-%m-%d')
+    except Exception:
+        return ''
 
 # 初始化异常记录（Supabase/API 分支回退到 local 时写入，供诊断面板展示）
 DATA_SOURCE_INIT_ERROR = ""
@@ -319,8 +356,6 @@ elif DATA_SOURCE == "supabase":
         # 用户管理相关函数（Supabase 模式 - 完整实现）
         def _claim_free(user_id=None):
             """领取免费段落（Supabase 模式）- 每日只领取一次，从 system_config 动态读取额度"""
-            from datetime import date
-            
             # 从 system_config 表动态读取免费段落数
             try:
                 config_val = get_config('free_paragraphs_daily')
@@ -332,12 +367,12 @@ elif DATA_SOURCE == "supabase":
             try:
                 user = db.query(User).filter(User.id == user_id).first()
                 if user:
-                    today = date.today()
+                    # [2026-11-26] 日界统一北京时间：DB 里是 UTC 绝对时刻，先换算再比日期
+                    today = _beijing_today_str()
                     
                     # 检查今日是否已领取
                     if user.last_claim_date:
-                        last_claim = user.last_claim_date.date() if hasattr(user.last_claim_date, 'date') else user.last_claim_date
-                        if last_claim == today:
+                        if _beijing_date_of(user.last_claim_date) == today:
                             # 今日已领取，不再重复发放
                             return 0
                     
@@ -1235,8 +1270,8 @@ def get_or_create_user_by_device(device_fingerprint: str, user_agent: str = None
                 'total_paragraphs_used': 0,
                 'total_converted': 0,
                 'is_active': True,
-                'created_at': datetime.now().isoformat(),
-                'last_login': datetime.now().isoformat(),
+                'created_at': _beijing_iso(),
+                'last_login': _beijing_iso(),
                 'conversion_history': [],
                 'style_mappings': {},
             }, user_id)
@@ -1269,7 +1304,7 @@ def get_or_create_user_by_device(device_fingerprint: str, user_agent: str = None
                 _uid = user_mapping[device_fingerprint]
                 _user = _load_user(_uid)
                 if _user:
-                    _user['last_login'] = datetime.now().isoformat()
+                    _user['last_login'] = _beijing_iso()
                     _save_user(_user, _uid)
                     return _ensure_default_tone_rules(_user, _uid)
 
@@ -1292,7 +1327,7 @@ def get_or_create_user_by_device(device_fingerprint: str, user_agent: str = None
                         user_mapping[device_fingerprint] = _claim_uid
                         with open(mapping_file, 'w', encoding='utf-8') as f:
                             json.dump(user_mapping, f, ensure_ascii=False, indent=2)
-                        _claimed_user['last_login'] = datetime.now().isoformat()
+                        _claimed_user['last_login'] = _beijing_iso()
                         _save_user(_claimed_user, _claim_uid)
                         logger.info(f"[IDENTITY] 已认领历史账号(本地映射) → user_id={_claim_uid}")
                         return _ensure_default_tone_rules(_claimed_user, _claim_uid)
@@ -1311,8 +1346,8 @@ def get_or_create_user_by_device(device_fingerprint: str, user_agent: str = None
                 'total_paragraphs_used': 0,
                 'total_converted': 0,
                 'is_active': True,
-                'created_at': datetime.now().isoformat(),
-                'last_login': datetime.now().isoformat(),
+                'created_at': _beijing_iso(),
+                'last_login': _beijing_iso(),
                 'conversion_history': [],
                 'style_mappings': {},
             }
@@ -1955,14 +1990,16 @@ def update_config(key: str, value: str, description: str = None) -> Dict:
             if existing:
                 # 更新现有记录
                 if description:
+                    # [2026-11-26] SQLite 的 CURRENT_TIMESTAMP 是 UTC，本地模式（含云端
+                    # 初始化失败回退到本地模式）会早 8 小时 → 显式写北京时间裸串。
                     cursor.execute(
-                        "UPDATE system_config SET config_value = ?, description = ?, updated_at = CURRENT_TIMESTAMP WHERE config_key = ?",
-                        (value, description, key)
+                        "UPDATE system_config SET config_value = ?, description = ?, updated_at = ? WHERE config_key = ?",
+                        (value, description, _beijing_now().strftime('%Y-%m-%d %H:%M:%S'), key)
                     )
                 else:
                     cursor.execute(
-                        "UPDATE system_config SET config_value = ?, updated_at = CURRENT_TIMESTAMP WHERE config_key = ?",
-                        (value, key)
+                        "UPDATE system_config SET config_value = ?, updated_at = ? WHERE config_key = ?",
+                        (value, _beijing_now().strftime('%Y-%m-%d %H:%M:%S'), key)
                     )
             else:
                 # 插入新记录

@@ -324,6 +324,16 @@ from identity import render_bridge_and_stop, clean_identity_url, hide_identity_i
 
 import hashlib
 
+
+def _now_beijing_iso() -> str:
+    """[2026-11-26] 全系统统一北京时间：降级用户数据里的时间戳出口。"""
+    try:
+        from user_tz import now_beijing_iso
+        return now_beijing_iso()
+    except Exception:
+        from datetime import timezone as _tz, timedelta as _td
+        return datetime.now(_tz(_td(hours=8))).isoformat()
+
 # 标记：用户初始化是否成功
 user_init_success = False
 
@@ -368,26 +378,11 @@ try:
     # 这段脚本直接改 window.top（线上 iframe 与顶层同源，已实测），应用一渲染就生效。
     hide_identity_in_top_url()
 
-    # [TZ 2026-11-24] ⚠️ 必须排在 clean_identity_url() **之前**：
-    # 云端 st.context.cookies 读不到 ws_tz，身份桥已把浏览器时区写进 URL 参数
-    # `ws_tz`；clean_identity_url() 会把它连同 ws_bid 一起删掉并触发 rerun。
-    # 所以先在这里把时区读进 session_state，之后地址栏清干净也不会丢。
-    # cookie 仍照常写（自托管 / 本地开发路径）；取不到时 user_tz 回退服务器本地时间，
-    # 且回退值不缓存，下一次 rerun 还会再试。
-    try:
-        from user_tz import (
-            capture_timezone_from_url, ensure_timezone_cookie, describe_user_tz,
-        )
-        if capture_timezone_from_url():
-            logger.info("[TZ] 已从 URL 参数读到浏览器时区（Cloud 路径）")
-        ensure_timezone_cookie()
-        # 留一行痕迹：排查"文件名时间不对"时，直接看这里就知道后端拿到的时区是什么
-        logger.info(f"[TZ] {describe_user_tz()}")
-    except Exception as e:  # 时区只是显示优化，绝不能因为它拖垮启动
-        logger.warning(f"[TZ] 时区探测跳过: {e}")
+    # [2026-11-26] 全系统时间统一为固定北京时间（UTC+08:00），见 user_tz.py。
+    # 不再读取浏览器时区 / cookie / URL 参数，零探测、零重载、零依赖。
 
     # 第二步：再把 iframe 自己的 URL 也清干净（同时删掉遗留的 `_ws_bid_bridge`
-    # 与 2026-11-24 新增的时区参数 ws_tz）。
+    # 与历史链接可能残留的时区参数 ws_tz）。
     # 背景：云端读不到 cookie，`?ws_bid=<设备号>` 是唯一入口，但它常驻地址栏 =
     # 把链接发出去就把额度/历史一起发出去了（开关见 config.HIDE_IDENTITY_PARAM）。
     # 为什么不会反复桥接：resolve_identity() 读到 URL 参数时已把 bid 记进
@@ -457,8 +452,9 @@ except Exception as e:
         'total_paragraphs_used': 0,
         'total_converted': 0,
         'is_active': False,
-        'created_at': datetime.now().isoformat(),
-        'last_login': datetime.now().isoformat(),
+        # [2026-11-26] 统一北京时间（裸 `datetime.now()` 在云端是 UTC，会差 8 小时）
+        'created_at': _now_beijing_iso(),
+        'last_login': _now_beijing_iso(),
         'conversion_history': [],
     }
     logger.warning(f"[WARN] 使用临时用户ID（无额度）: {fallback_id}")

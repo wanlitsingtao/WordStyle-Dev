@@ -27,25 +27,31 @@ import logging
 logger = logging.getLogger('WordStyle')
 
 
-def _local_stamp():
-    """给用户看的历史记录时间戳：优先按用户所在时区，取不到才退化服务器时间。
+def _beijing_now():
+    """固定北京时间（UTC+08:00）。
 
-    [2026-11-24] 与主链路 views/conversion.py 的 now_local() 对齐（云端服务器是
-    UTC，直接用 datetime.now() 会差 8 小时）。
+    [2026-11-26] 全系统统一北京时间，不再探测浏览器时区。云端服务器是 UTC，
+    直接用 datetime.now() 会差 8 小时，因此这里显式带 +08:00。
 
     ⚠️ user_tz 故意**函数内延迟导入**：本模块被 data_manager 在顶层 import，
     若把 user_tz 挂到模块顶层，精简部署 / 测试沙箱少复制一个文件就会让整个
-    数据访问层 import 失败（2026-11-24 全量自检实测踩过）。正常工程里 user_tz
-    一定存在，降级分支只在异常环境生效，不会影响线上口径。
-
-    格式仍是裸串 %Y-%m-%d %H:%M:%S，因为 conversion_history.time 参与「今日」
-    日界的 [:10] 比较（C 不做）。
+    数据访问层 import 失败（2026-11-24 全量自检实测踩过）。降级分支用内置偏移，
+    绝不再退回服务器本地时间。
     """
     try:
         from user_tz import now_local
-        return now_local().strftime('%Y-%m-%d %H:%M:%S')
+        return now_local()
     except Exception:
-        return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        from datetime import timezone, timedelta
+        return datetime.now(timezone(timedelta(hours=8)))
+
+
+def _local_stamp():
+    """给用户看的历史记录时间戳：固定北京时间（%Y-%m-%d %H:%M:%S 裸串）。
+
+    格式仍是裸串，因为 conversion_history.time 参与「今日」日界的 [:10] 比较。
+    """
+    return _beijing_now().strftime('%Y-%m-%d %H:%M:%S')
 
 
 @contextmanager
@@ -265,8 +271,8 @@ def claim_free_paragraphs(user_id=None):
     
     user_data = load_user_data(user_id)
     
-    # 获取今天的日期
-    today = datetime.now().strftime('%Y-%m-%d')
+    # 获取今天的日期（固定北京时间日界，云端服务器是 UTC）
+    today = _beijing_now().strftime('%Y-%m-%d')
     last_claim_date = user_data.get('last_free_quota_date', '')
     
     # 检查是否是同一天

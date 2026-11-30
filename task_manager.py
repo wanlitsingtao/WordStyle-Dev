@@ -19,6 +19,23 @@ try:
 except Exception:  # pragma: no cover - 兜底，保证脱离工程上下文时仍可用
     RESULTS_DIR = Path(__file__).parent / "temp" / "conversion_results"
 
+
+def _bj_stamp() -> str:
+    """北京时间的当前时刻（'YYYY-MM-DD HH:MM:SS' 裸串），给任务表的时间列用。
+
+    [2026-11-26] 全系统时间统一北京时间。SQLite 的 CURRENT_TIMESTAMP 是 **UTC**：
+    服务器在 UTC 时（云端初始化失败会回退到本地模式）写入会比国内用户早 8 小时，
+    再被管理后台按裸串原样显示。写入与 user_manager / views/conversion.py 的
+    conversion_history.time 同口径（北京时间裸串）。
+    ⚠️ expires_at 是内部过期计时器（与 datetime('now') 比较），不在此列、不要改。
+    """
+    try:
+        from user_tz import now_local
+        return now_local().strftime('%Y-%m-%d %H:%M:%S')
+    except Exception:  # 精简沙箱缺 user_tz 时同样不许退回服务器本地时间
+        from datetime import timezone as _tz
+        return datetime.now(_tz(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S')
+
 def init_database():
     """初始化数据库"""
     conn = sqlite3.connect(DB_PATH)
@@ -71,9 +88,9 @@ def create_task(user_id, filename, file_count, paragraphs, cost):
     
     cursor.execute("""
         INSERT INTO conversion_tasks 
-        (task_id, user_id, filename, file_count, paragraphs, cost, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-    """, (task_id, user_id, filename, file_count, paragraphs, cost, expires_at))
+        (task_id, user_id, filename, file_count, paragraphs, cost, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (task_id, user_id, filename, file_count, paragraphs, cost, _bj_stamp(), expires_at))
     
     conn.commit()
     conn.close()
@@ -89,9 +106,9 @@ def update_task_status(task_id, status, progress=None, error_message=None):
         progress = 0
         cursor.execute("""
             UPDATE conversion_tasks 
-            SET status = ?, started_at = CURRENT_TIMESTAMP, progress = ?
+            SET status = ?, started_at = ?, progress = ?
             WHERE task_id = ?
-        """, (status, progress, task_id))
+        """, (status, _bj_stamp(), progress, task_id))
     elif progress is not None:
         cursor.execute("""
             UPDATE conversion_tasks 
@@ -127,10 +144,10 @@ def complete_task(task_id, output_files):
     cursor.execute("""
         UPDATE conversion_tasks 
         SET status = 'COMPLETED', 
-            completed_at = CURRENT_TIMESTAMP,
+            completed_at = ?,
             output_files = ?
         WHERE task_id = ?
-    """, (output_files_json, task_id))
+    """, (_bj_stamp(), output_files_json, task_id))
     
     conn.commit()
     conn.close()
@@ -143,10 +160,10 @@ def fail_task(task_id, error_message):
     cursor.execute("""
         UPDATE conversion_tasks 
         SET status = 'FAILED', 
-            completed_at = CURRENT_TIMESTAMP,
+            completed_at = ?,
             error_message = ?
         WHERE task_id = ?
-    """, (error_message, task_id))
+    """, (_bj_stamp(), error_message, task_id))
     
     conn.commit()
     conn.close()
@@ -307,7 +324,7 @@ def register_or_login_user(user_id, user_data):
                     paragraphs_remaining = ?,
                     total_converted = ?,
                     total_paragraphs_used = ?,
-                    last_login = CURRENT_TIMESTAMP 
+                    last_login = ?
                 WHERE user_id = ?
             """, (
                 user_data.get('balance', 0.0),
@@ -316,6 +333,7 @@ def register_or_login_user(user_id, user_data):
                 # [FIX 2026-09-15] 原误读 paragraphs_used（该键不存在）会把累计已用段落数写成 0；
                 # 统一为标准键名 total_paragraphs_used，并保留旧键兜底
                 user_data.get('total_paragraphs_used', user_data.get('paragraphs_used', 0)),
+                _bj_stamp(),
                 user_id
             ))
         else:
@@ -325,14 +343,16 @@ def register_or_login_user(user_id, user_data):
                     user_id, balance, paragraphs_remaining,
                     total_converted, total_paragraphs_used,
                     created_at, last_login
-                ) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 user_id,
                 user_data.get('balance', 0.0),
                 user_data.get('paragraphs_remaining', 0),
                 user_data.get('total_converted', 0),
                 # [FIX 2026-09-15] 同 UPDATE 分支：统一为标准键名，避免累计已用段落数被写成 0
-                user_data.get('total_paragraphs_used', user_data.get('paragraphs_used', 0))
+                user_data.get('total_paragraphs_used', user_data.get('paragraphs_used', 0)),
+                _bj_stamp(),
+                _bj_stamp()
             ))
         
         conn.commit()

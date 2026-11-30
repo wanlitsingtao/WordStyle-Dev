@@ -772,11 +772,18 @@ class DocumentConverter:
         Args:
             tone_rules: 从持久化用户配置注入的语气规则字典。
                 未传入时使用空规则，不在转换器内置默认映射。
-            tzinfo: [TZ] 重名时备用文件名时间戳所用的时区。
-                Web 端传入来访用户所在时区（由浏览器 cookie 提供），这样
-                `xxx_235959.docx` 这种后缀对应用户手表上的时间而不是服务器时间。
-                桌面版（desk/）不传，保持本机时间，行为与改动前完全一致。
+            tzinfo: [2026-11-26] 重名时备用文件名时间戳所用的时区。
+                全系统已统一为固定北京时间（UTC+08:00，见 user_tz.py）；
+                **未传入时默认也是北京时间**，任何调用方都不再依赖服务器时区
+                （云端是 UTC，裸 datetime.now() 会让文件名后缀差 8 小时）。
+                桌面版（desk/）是独立副本，不受此影响。
         """
+        if tzinfo is None:
+            try:
+                from user_tz import BEIJING_TZ as tzinfo
+            except Exception:  # 精简沙箱可能没有 user_tz，退回内置常量
+                from datetime import timezone as _tz, timedelta as _td
+                tzinfo = _tz(_td(hours=8))
         self.tzinfo = tzinfo
         self.logger = None
         self.stats = {"para": 0, "table": 0, "heading": 0}
@@ -5115,7 +5122,7 @@ class DocumentConverter:
             return output_file
 
         base, ext = os.path.splitext(output_file)
-        # [TZ] 用调用方传入的时区（Web=用户本地，桌面=None=本机时间）
+        # [2026-11-26] 统一北京时间：self.tzinfo 默认即为 UTC+8（见 __init__）。
         time_suffix = datetime.now(self.tzinfo).strftime("_%H%M%S")
         candidate = f"{base}{time_suffix}{ext}"
 
@@ -5162,7 +5169,7 @@ class DocumentConverter:
 
                 # 生成新的文件名
                 base, ext = os.path.splitext(output_file)
-                # [TZ] 用调用方传入的时区（Web=用户本地，桌面=None=本机时间）
+                # [2026-11-26] 统一北京时间：self.tzinfo 默认即为 UTC+8。
                 time_suffix = datetime.now(self.tzinfo).strftime("_%H%M%S")
                 current_file = f"{base}{time_suffix}{ext}"
 

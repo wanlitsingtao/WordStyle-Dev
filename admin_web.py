@@ -14,7 +14,7 @@ st.set_page_config(
 
 import sys
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Optional
 
 # [OK] 支持UptimeRobot健康检查：通过URL参数检测
@@ -34,19 +34,10 @@ except Exception:
 # 添加项目路径
 sys.path.insert(0, os.path.dirname(__file__))
 
-# [TZ 2026-11-24] 管理后台是**独立 Streamlit 应用**，不经过 app.py 的 URL 参数桥。
-# Cloud 上 st.context.cookies 读不到 ws_tz，时间显示会一直退化为服务器 UTC。
-# 这里自建一次时区桥：先在清理前把 URL 参数读进会话，再写 cookie，最后在确实
-# 拿不到时区时注入一次桥脚本（带防循环标记，重载一次即可）。
-# ⚠️ 顺序不能变：clean_timezone_url() 只能在 capture 成功时调用，否则会重载循环。
-from user_tz import (
-    capture_timezone_from_url, clean_timezone_url, ensure_timezone_cookie,
-    ensure_timezone_bridge, format_local, describe_user_tz,
-)
-if capture_timezone_from_url():
-    clean_timezone_url()
-ensure_timezone_cookie()
-ensure_timezone_bridge()
+# [2026-11-26] 全系统时间统一为固定北京时间（UTC+08:00），见 user_tz.py。
+# 管理后台是独立 Streamlit 应用，此前专门为它搭的"时区桥"已整体拆除：
+# 不再探测 / 不再写 cookie / 不再重载，显示时间一律由 user_tz 出口渲染。
+from user_tz import BEIJING_TZ, format_local, describe_user_tz, sort_key_ts
 
 # 使用统一数据访问层（支持双模式）
 import data_manager  # 供下方诊断面板读取 DATA_SOURCE_INIT_ERROR
@@ -69,7 +60,7 @@ st.sidebar.info(f"DB URL: {'已配置' if DATABASE_URL else '未配置'}")
 
 # 显示详细诊断信息
 with st.sidebar.expander("诊断信息"):
-    # [TZ 2026-11-24] 后台时间按**管理员浏览器本地时区**显示，这里给出来源便于排查
+    # [2026-11-26] 全系统时间固定北京时间；这里给出当前口径便于排查
     st.write(f"**时区口径**: {describe_user_tz()}")
     st.write(f"**CONFIG_DATA_SOURCE**: {CONFIG_DATA_SOURCE}")
     st.write(f"**ACTUAL_DATA_SOURCE**: {ACTUAL_DATA_SOURCE}")
@@ -125,16 +116,16 @@ st.markdown("""
 #   - 本地 00:00-08:00 发生的注册/登录，UTC 日期还是前一天 -> 漏算
 #   - UTC 16:00 之后发生的记录会落到「明天」           -> 误算
 #
-# [2026-11-24] 口径拆成两层，**不要混用**：
+# [2026-11-26] 时间口径已统一为**固定北京时间**（软件只面向国内用户）：
 #   ① **显示**（注册时间 / 最后登录 / 创建时间 / 提交时间等给人看的列）
-#      → 一律走 user_tz.format_local()，按**管理员浏览器本地时区**渲染；
-#        带时区的 UTC 值换算，不带时区的历史裸串原样显示（绝不能硬 +8）。
+#      → 一律走 user_tz.format_local()：带时区的值（历史 UTC +00:00、新数据
+#        +08:00）换算到北京时间；不带时区的历史裸串原样显示（本来就是本机
+#        GMT+8 写的，即北京时间，硬平移反而改错）。
 #   ② **日界**（「今日新增」统计、任务页日期筛选）
 #      → 仍按北京时间比较，保持既有运营口径不变。
-#        这属于「按用户本地自然日」的范围（本次需求明确 **C 不做**），
-#        因此 BEIJING_TZ / to_beijing() / beijing_date_str() 只服务于 ②，
-#        不再用于任何显示函数。
-BEIJING_TZ = timezone(timedelta(hours=8))
+#        这属于「按用户本地自然日」的范围（需求明确 **C 不做**），
+#        因此 to_beijing() / beijing_date_str() 只服务于 ②。
+#   BEIJING_TZ 从 user_tz 导入（全工程唯一一份），本文件不再自定义。
 
 
 def to_beijing(dt_str):
@@ -165,10 +156,10 @@ def beijing_date_str(dt_str):
 
 
 def format_datetime(dt_str):
-    """格式化给人看的时间：**按管理员浏览器本地时区**显示（2026-11-24）。
+    """格式化给人看的时间：**统一北京时间**（2026-11-26）。
 
-    带时区的 UTC 值（DB / API）由 format_local() 换算；不带时区的历史裸串
-    （本地 JSON 模式）按 user_tz 的既定口径原样显示，绝不硬平移。
+    带时区的 UTC 值（DB / API）由 format_local() 换算到北京时间；不带时区的
+    历史裸串（本地 JSON 模式）按 user_tz 的既定口径原样显示，绝不硬平移。
     ⚠️ 日界统计仍走 beijing_date_str()（C 不做），不要用本函数比日期。
     """
     if dt_str and dt_str != '-':
@@ -251,8 +242,9 @@ def compute_conversion_task_stats(all_users, today):
                 failed += int(record.get('failed') or 0)
             except (TypeError, ValueError):
                 pass
-            # conversion_history.time 由 now_local() 写入（用户本地时区，国内即北京时间）
-            if str(record.get('time') or '')[:10] == today:
+            # conversion_history.time 由 now_local() 写入（统一北京时间裸串），
+            # 但历史记录可能是带时区的 ISO 串，这里统一换算成北京时间日期再比。
+            if beijing_date_str(record.get('time')) == today:
                 try:
                     today_count += int(record.get('success') or 0)
                 except (TypeError, ValueError):
@@ -295,14 +287,14 @@ def filter_sort_paginate_users(all_users, keyword, sort_by, page, page_size):
         users.sort(
             key=lambda x: (
                 _to_number(x.get('total_converted')),
-                str(x.get('created_at') or ''),
+                sort_key_ts(x.get('created_at')),
                 str(x.get('user_id') or ''),
             ),
             reverse=True
         )
     elif sort_by == "注册时间":
         users.sort(
-            key=lambda x: (str(x.get('created_at') or ''), str(x.get('user_id') or '')),
+            key=lambda x: (sort_key_ts(x.get('created_at')), str(x.get('user_id') or '')),
             reverse=True
         )
     elif sort_by == "剩余段落":
@@ -1081,7 +1073,7 @@ def show_system_config():
                         st.error(f"❌ 保存失败: {str(e)}")
             
             with col_info1:
-                st.caption(f"最后更新: {paragraph_price_config.get('updated_at', 'N/A')}")
+                st.caption(f"最后更新: {format_datetime(paragraph_price_config.get('updated_at', ''))}")
         
         # ==================== 免费额度 ====================
         with st.expander("🎁 免费额度配置", expanded=True):
@@ -1111,7 +1103,7 @@ def show_system_config():
                         st.error(f"❌ 保存失败: {str(e)}")
             
             with col_info2:
-                st.caption(f"最后更新: {free_paragraphs_config.get('updated_at', 'N/A')}")
+                st.caption(f"最后更新: {format_datetime(free_paragraphs_config.get('updated_at', ''))}")
         
         # ==================== 管理员联系 ====================
         with st.expander("👤 管理员联系方式", expanded=True):
@@ -1141,7 +1133,7 @@ def show_system_config():
                         st.error(f"❌ 保存失败: {str(e)}")
             
             with col_info3:
-                st.caption(f"最后更新: {admin_contact_config.get('updated_at', 'N/A')}")
+                st.caption(f"最后更新: {format_datetime(admin_contact_config.get('updated_at', ''))}")
         
         # ==================== 文件配置 ====================
         with st.expander("📄 文件限制配置", expanded=False):
@@ -1172,7 +1164,7 @@ def show_system_config():
                         st.error(f"❌ 保存失败: {str(e)}")
             
             with col_info4:
-                st.caption(f"最后更新: {max_file_size_config.get('updated_at', 'N/A')}")
+                st.caption(f"最后更新: {format_datetime(max_file_size_config.get('updated_at', ''))}")
         
         # ==================== 任务清理 ====================
         with st.expander("🗑️ 任务清理配置", expanded=False):
@@ -1203,7 +1195,7 @@ def show_system_config():
                         st.error(f"❌ 保存失败: {str(e)}")
             
             with col_info5:
-                st.caption(f"最后更新: {task_expiry_config.get('updated_at', 'N/A')}")
+                st.caption(f"最后更新: {format_datetime(task_expiry_config.get('updated_at', ''))}")
         
         # ==================== 维护模式 ====================
         with st.expander("🔧 维护模式配置", expanded=False):
@@ -1243,7 +1235,7 @@ def show_system_config():
                         st.error(f"❌ 保存失败: {str(e)}")
             
             with col_info6:
-                st.caption(f"最后更新: {maintenance_mode_config.get('updated_at', 'N/A')}")
+                st.caption(f"最后更新: {format_datetime(maintenance_mode_config.get('updated_at', ''))}")
         
         # ==================== 批量操作 ====================
         st.markdown("---")

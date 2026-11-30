@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from pydantic import BaseModel
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from uuid import UUID
 
 from ..core.database import get_db
@@ -73,9 +73,10 @@ def submit_comment(
             username=new_comment.username,
             content=new_comment.content,
             rating=new_comment.rating,
-            # [TZ] 用 isoformat 保留时区偏移，前端 user_tz.format_local() 再按查看者时区渲染。
-            # 以前 strftime 成裸串会丢掉时区，云端（UTC）返回的时间比用户手表早 8 小时。
-            timestamp=new_comment.created_at.isoformat() if new_comment.created_at else datetime.now(timezone.utc).isoformat(),
+            # [2026-11-26] 全系统固定北京时间：isoformat 保留 +08:00 偏移，前端
+            # user_tz.format_local() 统一换算显示；历史 UTC 值（+00:00）也能正确换算。
+            # 以前 strftime 成裸串会丢掉时区，云端返回的时间会差 8 小时。
+            timestamp=new_comment.created_at.isoformat() if new_comment.created_at else datetime.now(timezone(timedelta(hours=8))).isoformat(),
             likes=new_comment.likes,
             user_id=new_comment.user_id
         )

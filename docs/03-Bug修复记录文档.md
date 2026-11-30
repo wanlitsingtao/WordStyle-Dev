@@ -2,6 +2,92 @@
 
 ## Bug 修复记录
 
+### Bug #031: 全系统时间统一为固定北京时间（替换 #030 的浏览器时区方案）
+
+**日期**: 2026-11-26（2026-11-30 收尾）  
+**严重级别**: 🟠 中（云端服务器 UTC，前台/后台/后端所有时间比国内用户早 8 小时）  
+**影响范围**: `user_tz.py`、`identity.py`、`app.py`、`admin_web.py`、`doc_converter.py`、
+  `file_manager.py`、`task_manager.py`、`data_manager.py`、`user_manager.py`、
+  `account_manager.py`、`comments_manager.py`、`utils.py`、`views/conversion.py`、
+  `views/comments.py`、`components/dialogs/history.py`、`components/dialogs/feedback.py`、
+  `backend/app/api/admin.py`、`backend/app/api/comments.py`、`backend/app/api/feedback.py`、
+  `backend/app/api/monitoring.py`、`temp/test_timezone_unify_20261124.py`、docs 01/02/03  
+**需求来源**: 用户 2026-11-26 明确「系统中不管是前台用户使用、还是后台管理端，所有涉及时间
+  信息的地方」（点名转换结果文件名时间后缀仍是北京时间，说明上轮没覆盖全）、
+  「将所有的时间都统一为北京时间，我们这个软件只给国内用」。
+
+**根因**:
+
+1. 云端服务器（Streamlit Community Cloud / Render）时区是 UTC，裸 `datetime.now()` /
+   `strftime()` / SQLite `CURRENT_TIMESTAMP` / PostgreSQL `CURRENT_DATE` 都比国内用户早 8 小时。
+   本地开发是 GMT+8，看起来是对的，极易误判为「已生效」。
+2. #030 的时区桥方案（cookie / URL 参数回传浏览器时区）在 Cloud 上读不到 Cookie 头、
+   独立应用还要各自建桥，链路长且**线上无法验证**，实测线上仍是 UTC。用户 2026-11-26
+   点名批评后，方向改为固定北京时间，做减法。
+
+**修改内容**:
+
+1. **地基（一个常量、一个出口）**：`user_tz.py` 重写为固定北京时间薄层 ——
+   `BEIJING_TZ = timezone(timedelta(hours=8))`、`now_local()`、`local_stamp()`、
+   `now_beijing_iso()`（`now_utc_iso` 为兼容别名）、`format_local()`、`sort_key_ts()`、
+   `get_user_tzinfo()`（恒返回 `BEIJING_TZ`）、`describe_user_tz()`（固定诊断文字）。
+   删除时区探测、cookie / URL 桥、会话缓存、rst 依赖。`identity.py` 的桥脚本不再写
+   `ws_tz`；`clean_identity_url()` 仅保留对历史遗留 `ws_tz` 参数的清理，身份桥 `ws_bid` 不动。
+   `app.py` / `admin_web.py` 删除探测块与独立时区桥；后台 `BEIJING_TZ` 从 `user_tz` 导入，
+   本文件不再自定义。
+2. **写入侧（全部北京时间）**：转换结果文件名 `result_<名>_<local_stamp()>.docx`；
+   `DocumentConverter.__init__` 默认 `tzinfo=BEIJING_TZ`，两处备用文件名后缀
+   `datetime.now(self.tzinfo)` 自动正确；转换历史 `time`、留言/反馈时间戳、反馈默认标题
+   日期、降级用户数据 `created_at`/`last_login`、`comments_manager._now_stamp()`、
+   `file_manager` 三处 `st_ctime` 换算（`fromtimestamp(ts, +08:00).isoformat()`）。
+   `utils.py` / `user_manager.py` / `data_manager.py` / `account_manager.py` /
+   `comments_manager.py` / `app.py` 的降级分支（精简沙箱缺 `user_tz`）一律用内置 +08:00，
+   **绝不退回服务器本地时间**；`user_tz` 导入放函数内，避免顶层依赖拖垮数据访问层。
+3. **显示侧（统一 `format_local()`）**：管理后台 `format_datetime()` 与「生成时间」列、
+   `components/dialogs/history.py`、`views/conversion.py` 的转换时间 caption、
+   `views/comments.py` 的留言时间全部收口；带时区的历史 UTC（+00:00）与新值（+08:00）
+   都换算成北京时间，不带时区的历史裸串按既定口径原样显示、不迁移。
+   `admin_web.py` 的 `to_beijing()` / `beijing_date_str()` 只留给日界统计。
+4. **后端 API**：`admin.py` 返回的任务 `time` 列先 `astimezone(_BEIJING_TZ)` 再 strftime；
+   `comments.py` / `feedback.py` 创建时间兜底改 `datetime.now(timezone(timedelta(hours=8)))`。
+   后端是独立进程，不能依赖项目根的 `user_tz`，各处用内置 +08:00 常量。
+5. **2026-11-30 全量扫描补漏 4 处**（上轮「改完才扫」漏掉的）：
+   - `admin_web.py` 6 处系统配置「最后更新」原先直接显示 `updated_at` 原串（Supabase 下
+     是带 +00:00 的 UTC ISO 串），改走 `format_datetime()`；
+   - `data_manager.update_config()` 的本地 SQLite 分支由 `CURRENT_TIMESTAMP` 改为绑定
+     `_beijing_now().strftime('%Y-%m-%d %H:%M:%S')`（北京时间裸串）；
+   - `task_manager.py` 的任务创建/开始/完成时间与 users 登录时间由 `CURRENT_TIMESTAMP`
+     改为新增的 `_bj_stamp()`（北京时间裸串），`expires_at` 等内部计时器不动；
+   - 后端 `monitoring.py` 的「今日活跃用户 / 今日任务」由 `DATE(created_at) = CURRENT_DATE`
+     改为 `_beijing_today_window()` 生成带 +08:00 的半开区间 `[今日 0 点, 次日 0 点)`
+     参数化传入 SQL（不用 `AT TIME ZONE` 等数据库方言，timestamp/timestamptz 列都适用）。
+
+**明确不做 / 未改动边界**:
+
+- 桌面版 `desk/` 本次不改（用户默认约定），仍是裸 `datetime.now()`。
+- 内部计时：文件锁超时、缓存 TTL、耗时统计、JWT 过期、登录会话 Unix 秒、任务过期天数 ——
+  不是给人看的时间，掺时区反而出错。
+- 后端 ORM 的 `datetime.now()` 写入不动：列是 `DateTime(timezone=True)`，Render 会话时区
+  UTC，写入已是 UTC 绝对时刻，显示时由 `format_local()` 换算。
+- 主链路每日免费额度换日沿用上一轮已落盘的改动：`_beijing_today_str()` /
+  `_beijing_date_of()` 把换日点从 UTC 0 点挪到北京时间 0 点，发放逻辑（覆盖式重置为
+  `free_paragraphs`）不变；「今日新增」/ 任务日期筛选继续走 `beijing_date_str()`。
+  后端 API 模式的额度日界仍是服务器 `date.today()`（线上实际走 supabase 模式，不受影响）。
+- 数据库表结构与历史数据不动：**无 SQL 迁移、无需 `dbscript\`、无数据回填**。
+
+**验证**: 重写 `temp/test_timezone_unify_20261124.py` 为 48 例（R 组真实调用 `user_tz`、
+  F 组显示/排序换算、X 组 AST 抽取真实函数体、G 组全量扫描补漏、S 组静态契约、
+  P 组旧实现阳性对照、C 组边界不回归），含「模拟服务器 UTC」与「旧裸 `datetime.now()`
+  会差 8 小时」的对照；本地模式任务表 / 配置项在 `temp/` 时间戳命名的独立沙箱里
+  真实跑 SQLite，不碰工程数据文件。跑完核对 `data/user_data.json` / `user_mapping.json` /
+  `conversion_tasks.db` 的 sha256 前后一致；源码与 docs 做 CRLF 字节级校验（裸 LF = 0、
+  无 BOM）；docs 三份与 runner 3.10 契约同步为 #031。
+  ⚠️ 本地验证不了的部分：真实 PostgreSQL 上 `monitoring` 的区间查询、后端 ORM 时间列的
+  实际写入、云端页面渲染，需上线后核对；不拿本地测试数字冒充线上结论。
+
+> 说明：下方 Bug #030 记录的是 2026-11-24 的 A+B 浏览器时区桥方案，已被本条**整体替换**，
+> 仅作为修复历史保留，其中的「修改内容 / 验证（31 例）」不再对应当前实现。
+
 ### Bug #030: 系统时间统一——云端时区失效 + 各页显示口径不一致（A+B，C 不做）
 
 **日期**: 2026-11-24  

@@ -6,7 +6,7 @@
 import streamlit as st
 import logging
 
-# 默认标题里的日期按用户本地时区取（云端服务器是 UTC，直接用 datetime.now() 会差 8 小时）
+# [2026-11-26] 默认标题里的日期按固定北京时间取（云端服务器是 UTC，裸 datetime.now() 会差 8 小时）
 from user_tz import local_stamp
 
 logger = logging.getLogger('WordStyle')

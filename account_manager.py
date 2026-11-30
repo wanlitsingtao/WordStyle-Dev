@@ -41,6 +41,16 @@ def _hash_password(password: str) -> str:
     return hashlib.sha256(password.encode('utf-8')).hexdigest()
 
 
+def _beijing_iso() -> str:
+    """[2026-11-26] 全系统固定北京时间；沙箱缺 user_tz 时退回内置 UTC+08:00。"""
+    try:
+        from user_tz import now_beijing_iso
+        return now_beijing_iso()
+    except Exception:
+        from datetime import timezone, timedelta
+        return datetime.now(timezone(timedelta(hours=8))).isoformat()
+
+
 class AccountManager:
     """
     账号管理器 —— 纯账号绑定/登录逻辑，不涉及段落额度。
@@ -302,7 +312,7 @@ class AccountManager:
             "username": username.strip(),
             "password_hash": _hash_password(password),
             "bound_device": device_fp,
-            "created_at": datetime.now().isoformat(),
+            "created_at": _beijing_iso(),
         }
         self._save_local_accounts(data)
         logger.info(f"账号绑定成功: 设备 {device_fp[:12]}... → 用户名 {username}")

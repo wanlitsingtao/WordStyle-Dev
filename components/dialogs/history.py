@@ -6,8 +6,8 @@
 import streamlit as st
 import logging
 
-# [TZ 2026-11-24] 时间显示统一收口到 user_tz.format_local()：带时区的 UTC 值
-# 按查看者本地时区换算，历史裸串原样显示。
+# [2026-11-26] 时间显示统一收口到 user_tz.format_local()：带时区的值统一
+# 换算成固定北京时间，历史无时区裸串原样显示（本来就是北京时间）。
 from user_tz import format_local
 
 logger = logging.getLogger('WordStyle')

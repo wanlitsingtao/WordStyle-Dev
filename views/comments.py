@@ -11,8 +11,10 @@ import streamlit as st
 
 from state import app_state
 from utils import sanitize_html
-# 存储统一记 UTC（原始服务器时间），展示按用户本地时区渲染；排序用安全键（带偏移的 ISO 串不能直接比字符串）
-from user_tz import now_utc_iso, format_local, sort_key_ts
+# [2026-11-26] 存储与展示统一为固定北京时间（UTC+08:00）；今/历史数据一律走
+# format_local() 换算；排序用 sort_key_ts() 安全键（带偏移的 ISO 串不能直接比字符串）。
+# now_utc_iso 是兼容别名，语义已是北京时间。
+from user_tz import now_beijing_iso, format_local, sort_key_ts
 
 logger = logging.getLogger('WordStyle')
 
@@ -107,7 +109,7 @@ def add_comment(username, content, rating=5):
         'username': username or f'用户{app_state.get_user_id()[:6]}',
         'content': content,
         'rating': rating,
-        'timestamp': now_utc_iso(),
+        'timestamp': now_beijing_iso(),
         'likes': 0,
         'user_id': app_state.get_user_id()
     }

@@ -7,7 +7,7 @@ import os
 import time
 import logging
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Tuple
 
 logger = logging.getLogger(__name__)
@@ -159,7 +159,12 @@ class FileManager:
                     'user_id': self._extract_user_id(file_path.name, 'temp_source_'),
                     'filename': file_path.name,
                     'file_type': '源文件',
-                    'created_at': datetime.fromtimestamp(stat.st_ctime).isoformat(),
+                    # [2026-11-26] st_ctime 是 Unix 绝对时刻；fromtimestamp 不带 tz 会用
+                    # 服务器本地时区（云端 UTC），".isoformat()" 后再交给 format_local()
+                    # 就被当成"已是本地时间"原样显示，差 8 小时。显式带 +08:00，
+                    # 前端统一出口才能换算正确。
+                    'created_at': datetime.fromtimestamp(
+                        stat.st_ctime, timezone(timedelta(hours=8))).isoformat(),
                     'size_bytes': stat.st_size,
                     'size_kb': round(stat.st_size / 1024, 2),
                     'is_expired': False,  # 临时文件应立即清理，不过期
@@ -174,7 +179,12 @@ class FileManager:
                     'user_id': self._extract_user_id(file_path.name, 'temp_template_'),
                     'filename': file_path.name,
                     'file_type': '模板文件',
-                    'created_at': datetime.fromtimestamp(stat.st_ctime).isoformat(),
+                    # [2026-11-26] st_ctime 是 Unix 绝对时刻；fromtimestamp 不带 tz 会用
+                    # 服务器本地时区（云端 UTC），".isoformat()" 后再交给 format_local()
+                    # 就被当成"已是本地时间"原样显示，差 8 小时。显式带 +08:00，
+                    # 前端统一出口才能换算正确。
+                    'created_at': datetime.fromtimestamp(
+                        stat.st_ctime, timezone(timedelta(hours=8))).isoformat(),
                     'size_bytes': stat.st_size,
                     'size_kb': round(stat.st_size / 1024, 2),
                     'is_expired': False,
@@ -195,7 +205,9 @@ class FileManager:
                         'user_id': self._extract_user_id_from_result(file_path.name),
                         'filename': file_path.name,
                         'file_type': '转换结果',
-                        'created_at': datetime.fromtimestamp(stat.st_ctime).isoformat(),
+                        # [2026-11-26] st_ctime 用北京时间输出（理由见上方源文件处注释）
+                        'created_at': datetime.fromtimestamp(
+                            stat.st_ctime, timezone(timedelta(hours=8))).isoformat(),
                         'size_bytes': stat.st_size,
                         'size_kb': round(stat.st_size / 1024, 2),
                         'is_expired': stat.st_mtime < cutoff_time,

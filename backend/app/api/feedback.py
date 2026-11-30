@@ -5,7 +5,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional, List
 
 from ..core.database import get_db
@@ -74,8 +74,9 @@ def submit_feedback(
             description=new_feedback.description,
             contact=new_feedback.contact,
             status=new_feedback.status,
-            # [TZ] 同 comments.py：保留时区偏移，交给前端按查看者时区渲染
-            created_at=new_feedback.created_at.isoformat() if new_feedback.created_at else datetime.now(timezone.utc).isoformat()
+            # [2026-11-26] 同 comments.py：固定北京时间，isoformat 保留 +08:00 偏移，
+            # 交给前端 user_tz.format_local() 统一换算显示。
+            created_at=new_feedback.created_at.isoformat() if new_feedback.created_at else datetime.now(timezone(timedelta(hours=8))).isoformat()
         )
     
     except Exception as e:

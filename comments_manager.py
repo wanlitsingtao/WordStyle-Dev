@@ -6,7 +6,7 @@
 import json
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from config import COMMENTS_FILE, MAX_COMMENT_LENGTH, COMMENTS_PER_PAGE, LOCK_TIMEOUT_SECONDS
 from utils import sanitize_html
@@ -16,24 +16,24 @@ logger = logging.getLogger('WordStyle')
 
 
 def _now_stamp() -> str:
-    """业务时间戳：统一记 UTC（ISO 带偏移，如 2026-10-29T05:08:30+00:00）。
+    """业务时间戳：统一记**北京时间**（ISO 带 +08:00 偏移）。
 
-    设计口径（用户 2026-10-29 拍板）：**存储记原始的服务器/UTC 时间，
-    展示时按用户本地时间渲染**（展示侧用 user_tz.format_local()）。
-    与后端 API 路径 DB 的 created_at（UTC）字面口径完全一致。
+    口径（用户 2026-11-26 定）：软件只面向国内用户，全系统时间固定北京时间
+    UTC+08:00，见 user_tz.py。写入与显示都用同一时区，前端 format_local()
+    对历史 UTC 值（+00:00）仍会正确换算，历史数据无需迁移。
 
     注意只用于**落库/落盘的时间**，文件锁超时那几处 `datetime.now()`
     绝不能换成它——那是计算时间差的计时器，掺进别的时区会让锁提前/永不释放。
 
-    user_tz 模块不可用时的回退：同样记 UTC（不依赖 user_tz），
+    user_tz 模块不可用时的回退：同样固定 +08:00（不依赖 user_tz），
     保证无论走哪条路径存储口径都一致；历史裸串由 format_local 原样显示。
     """
     try:
-        from user_tz import now_utc_iso
-        return now_utc_iso()
+        from user_tz import now_beijing_iso
+        return now_beijing_iso()
     except Exception as e:  # 时区只是显示优化，绝不能因为它写不进评论
         logger.debug(f"[TZ] 时间戳回退: {e}")
-        return datetime.now(timezone.utc).isoformat()
+        return datetime.now(timezone(timedelta(hours=8))).isoformat()
 
 
 # 文件锁机制（与user_manager中相同）
