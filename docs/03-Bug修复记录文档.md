@@ -2,6 +2,28 @@
 
 ## Bug 修复记录
 
+### Bug #035: 数据看板新增用户增长趋势图（新需求）
+
+**日期**: 2026-12-06  
+**类型**: 🟢 新需求（数据可视化）
+
+**需求**：在数据看板页增加用户增长趋势图，按北京时间自然日看每日新增与累计注册用户。
+
+**实现**（只改 `bid-buddy-dev`，未提交、未同步 pub）：
+1. `admin_web.build_user_growth_series(all_users, today=None, days=30)` 纯函数：
+   日期一律取 `beijing_date_str(created_at)`（与「今日新增」同源）；无注册时间 /
+   解析失败 / 未来日期跳过；日期连续补零；窗口前的注册计入累计基线。
+2. `show_dashboard()` 在指标卡下方新增「👥 用户增长趋势」区：`st.selectbox` 切换
+   近 7/30/90 天与全部时间，原生 `st.bar_chart`（每日新增）+ `st.line_chart`
+   （累计注册）并排展示；两者量级差大，不分在同一坐标轴。
+3. 无新增依赖（不用 Altair / Plotly），无 SQL、无表结构变更、数据文件零改动。
+
+**验证**：`temp/test_user_growth_series.py` 22 例全绿（AST 抽取真实函数与真实
+`beijing_date_str`，含 UTC 跨零点、Z 结尾、补零、基线、脏数据与 UI 契约）；
+用户管理 26 / 9 / 19 例回归全绿。
+
+---
+
 ### Bug #034: 点用户管理列头跳回数据看板 —— 改用 st.dataframe 全量渲染
 
 **日期**: 2026-12-06  

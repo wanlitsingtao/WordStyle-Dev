@@ -14,7 +14,7 @@ st.set_page_config(
 
 import sys
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 # [OK] 支持UptimeRobot健康检查：通过URL参数检测
@@ -250,6 +250,60 @@ def compute_conversion_task_stats(all_users, today):
                 except (TypeError, ValueError):
                     pass
     return {'total': total, 'today': today_count, 'failed': failed}
+
+
+def build_user_growth_series(all_users, today=None, days=30):
+    """按北京时间自然日统计用户增长（纯函数，便于自动化测试；不含 Streamlit 依赖）。
+
+    与「今日新增」指标同源：日期一律走 beijing_date_str() 换算，避免 UTC 日界错位。
+    只统计有合法 created_at 的用户；无注册时间 / 解析失败的记录不进曲线，也不报错。
+
+    :param all_users: load_all_users_data() 的用户列表
+    :param today: 北京时间今天 YYYY-MM-DD；None 时现场取
+    :param days: 窗口天数（含今天）；0 表示从最早注册日覆盖到今天
+    :return: [{'date': 'YYYY-MM-DD', 'new_users': int, 'total_users': int}, ...]，
+             日期连续（没有注册的日期补 0），total_users 含窗口开始前的累计注册数
+    """
+    if not today:
+        today = datetime.now(BEIJING_TZ).strftime('%Y-%m-%d')
+    today_dt = datetime.strptime(today, '%Y-%m-%d').date()
+
+    daily_counts = {}
+    for user in all_users or []:
+        if not isinstance(user, dict):
+            continue
+        day_str = beijing_date_str(user.get('created_at'))
+        if not day_str:
+            continue
+        try:
+            day = datetime.strptime(day_str, '%Y-%m-%d').date()
+        except ValueError:
+            continue
+        daily_counts[day] = daily_counts.get(day, 0) + 1
+
+    # 窗口起点：近 N 天从今天倒推；全部时间从最早注册日（不晚于今天）起
+    if days and days > 0:
+        start = today_dt - timedelta(days=days - 1)
+    elif daily_counts:
+        start = min(min(daily_counts), today_dt)
+    else:
+        start = today_dt
+
+    # 窗口之前注册的算作基线，否则「累计用户」会从 0 起跳，与总用户数对不上
+    cumulative = sum(count for day, count in daily_counts.items() if day < start)
+
+    series = []
+    cursor = start
+    while cursor <= today_dt:
+        new_users = daily_counts.get(cursor, 0)
+        cumulative += new_users
+        series.append({
+            'date': cursor.strftime('%Y-%m-%d'),
+            'new_users': new_users,
+            'total_users': cumulative,
+        })
+        cursor += timedelta(days=1)
+    return series
 
 
 # 用户列表列：顺序即 st.dataframe 的列顺序（列头点击排序由表格组件在浏览器内完成）。
@@ -490,6 +544,34 @@ def show_dashboard():
             "「总转换数」同源；conversion_tasks 表仅作任务日志，超过保留期会被清理，不参与统计。"
         )
         
+        # [2026-12-06] 用户增长趋势：只做统计 + Streamlit 原生图表，不引入新依赖。
+        # 两个视图分开画：新增量级小、累计量级大，混在一张图会把新增压成平线。
+        st.markdown("### 👥 用户增长趋势")
+        growth_range = st.selectbox(
+            "统计范围",
+            ("近 7 天", "近 30 天", "近 90 天", "全部时间"),
+            index=1,
+            key="user_growth_range",
+        )
+        growth_days = {"近 7 天": 7, "近 30 天": 30, "近 90 天": 90, "全部时间": 0}[growth_range]
+        growth_series = build_user_growth_series(all_users, today, growth_days)
+        if growth_series:
+            import pandas as pd
+            growth_df = pd.DataFrame(growth_series).set_index('date')
+            growth_col1, growth_col2 = st.columns(2)
+            with growth_col1:
+                st.caption("每日新增用户（北京时间自然日，与「今日新增」同源）")
+                st.bar_chart(growth_df['new_users'])
+            with growth_col2:
+                st.caption("累计注册用户（含统计范围之前的注册）")
+                st.line_chart(growth_df['total_users'])
+            st.caption(
+                "口径：按用户 created_at 换算北京时间后分日统计；无注册时间的记录不进图。"
+                "切换统计范围只影响图表，不影响上方指标。"
+            )
+        else:
+            st.info("暂无可统计的用户注册时间数据，无法绘制增长趋势。")
+
         st.markdown("### 📈 转换任务统计")
         
         # 任务状态分布（已完成/失败来自 conversion_history 累计；处理中/等待中来自任务表）
