@@ -2,6 +2,40 @@
 
 ## Bug 修复记录
 
+### Bug #034: 点用户管理列头跳回数据看板 —— 改用 st.dataframe 全量渲染
+
+**日期**: 2026-12-06  
+**严重级别**: 🔴 高（功能可用性：每次点列头都退回首页，必须重新进入用户管理页）
+
+**问题**：#033 用真 `<table>` 的 `<th><a href="?sort_col=…">` 触发排序，但该链接是
+**整页导航**：浏览器重载整个 Streamlit 应用 → `session_state` 被清空 → 侧边栏
+`st.radio` 回到默认第一项「📊 数据看板」。用户点一次列头就跳回首页，还要再点回
+用户管理页才能看到排序结果，完全不可用。
+
+**根因**：管理后台用侧边栏 `st.radio` + session_state 切页，任何整页导航都会丢失当前页；
+而 `st.dataframe` 的列头排序本就是浏览器内部行为，无需导航。
+
+**修复**：
+1. 删除 `build_user_table_html()`（含 `<th><a href>` 列头与 `urlencode` 导入）、
+   `st.html` 表格渲染、`st.query_params` 排序参数读写。
+2. 用户列表回到 `st.dataframe(user_data, use_container_width=True, hide_index=True)`，
+   且传入**全量**用户：分页从一开始就省不了查询（`load_all_users_data()` 一次读全量），
+   故删除「每页显示」「上一页/下一页」与 `user_page` 状态。列头点击由表格组件在
+   浏览器内对全部数据排序，不 rerun、不跳页、搜索词不丢。
+3. `filter_sort_paginate_users` 仍是初始排序 + 搜索过滤的唯一纯逻辑实现
+   （渲染时 `page_size = len(all_users)`，即不分页）；`build_user_table_rows` 仍是
+   UI 与测试共用的显示行函数。
+
+**验证**：`temp/test_admin_user_paging.py`（26 例，含 `TestFullDatasetSort` 全量排序
+阳性对照）、`test_admin_user_management_smoke.py`（9 例）、`test_admin_used_paragraphs.py`
+（19 例）全绿；UI 契约断言「原生 st.dataframe + 无 URL 导航 / 无分页按钮 / 无 HTML 表格」。
+列头点击本身的浏览器交互本地桩无法模拟，列为上线人工确认项。
+
+**边界**：无新增依赖、无 SQL、无表结构变更、数据文件零改动；只改 dev，未同步 pub、未提交。
+#032 / #033 记录保留为历史。
+
+---
+
 ### Bug #033: 用户管理列表改用真表头（替换 #032 的列头按钮行）
 
 **日期**: 2026-12-03  

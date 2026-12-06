@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import Optional
 
 # [OK] 支持UptimeRobot健康检查：通过URL参数检测
-from urllib.parse import urlparse, parse_qs, urlencode
+from urllib.parse import urlparse, parse_qs
 try:
     # 获取当前URL参数
     query_params = st.query_params
@@ -252,8 +252,7 @@ def compute_conversion_task_stats(all_users, today):
     return {'total': total, 'today': today_count, 'failed': failed}
 
 
-# [2026-11-30 / Bug #032] 用户列表列头：顺序即界面列顺序。
-# 每个列头都是一枚按钮，点击后由服务器对**全量用户**重新排序，排序完成后才分页。
+# 用户列表列：顺序即 st.dataframe 的列顺序（列头点击排序由表格组件在浏览器内完成）。
 USER_LIST_COLUMNS = [
     "用户ID", "剩余段落", "已用段落", "总转换数", "余额",
     "状态", "注册时间", "最后登录", "用户名",
@@ -267,11 +266,9 @@ def filter_sort_paginate_users(all_users, keyword, sort_col, desc, page, page_si
 
     （抽离为独立函数，便于自动化测试；不含任何 Streamlit 依赖）
 
-    [2026-11-30 / Bug #032] 排序改由「列头按钮」驱动：
-      · sort_col 取 USER_LIST_COLUMNS 中的列名，任意一列都可排序；desc 控制升/降序。
-      · 排序发生在分页之前、作用于全部匹配用户，翻页不会改变全局顺序。
-      · 界面表格改用 st.table（静态、无客户端表头排序），彻底消除
-        「点表头只排当前页」的误导行为。
+    [2026-12-06 / Bug #034] 界面已改为 st.dataframe 全量渲染、列头点击由表格
+    组件在浏览器内排序。本函数仍作为「初始排序 + 搜索过滤」的唯一纯逻辑实现：
+    渲染时 page 传 1、page_size 传总数，一次取回全部已排序用户交给表格。
 
     :param all_users: 用户字典列表。调用方需为每个用户预填 ``_used_paragraphs``
                       派生字段（由 get_used_paragraphs() 计算），供「已用段落」列排序
@@ -279,7 +276,7 @@ def filter_sort_paginate_users(all_users, keyword, sort_col, desc, page, page_si
     :param sort_col: 排序列名，取值 USER_LIST_COLUMNS
     :param desc: True 降序 / False 升序
     :param page: 目标页码（从 1 开始，越界会被自动纠正）
-    :param page_size: 每页条数
+    :param page_size: 每页条数（渲染时传总数 = 不分页）
     :return: (page_users, total, total_pages, current_page, start_idx, end_idx)
     """
     def _to_number(value):
@@ -371,65 +368,6 @@ def build_user_table_rows(users):
             "用户名": username if username else "未绑定",
         })
     return rows
-
-
-def build_user_table_html(rows, sort_col, sort_desc, query_base):
-    """生成真 <table> 的 HTML（列头为可点击链接，点击后改 URL 参数触发重跑）。
-
-    设计（2026-12-03 / Bug #033）：
-      · 列头是真正的 <th><a>，不是额外一排按钮；点击即把 sort_col / sort_desc 写进 URL。
-      · Python 侧从 URL 读参数 → filter_sort_paginate_users 对**全量**用户排序 → 分页 → 本函数渲染。
-        排序口径仍是唯一实现（Python 纯函数），无 JS 复刻、无 DOMPurify 脚本注入风险。
-      · query_base 是调用方给出的「除排序外需保留的 URL 参数」字典（q / page / page_size）。
-
-    :return: (html_text, sort_links)；sort_links 为列名 → href，便于测试断言列头可点。
-    """
-    import html as _html
-
-    def _href(col):
-        params = dict(query_base)
-        params['sort_col'] = col
-        # 点当前列 → 切换升/降；点新列 → 默认降序
-        params['sort_desc'] = '0' if (col == sort_col and sort_desc) else '1'
-        params['page'] = 1
-        return '?' + urlencode(params)
-
-    head = []
-    for col in USER_LIST_COLUMNS:
-        mark = ''
-        if col == sort_col:
-            mark = ' <span class="ws-sort-mark">' + ('▼' if sort_desc else '▲') + '</span>'
-        cls = ' class="ws-sorted"' if col == sort_col else ''
-        head.append(
-            '<th' + cls + '><a href="' + _html.escape(_href(col), quote=True) + '">'
-            + _html.escape(col) + mark + '</a></th>'
-        )
-
-    body = []
-    for row in rows:
-        cells = []
-        for col in USER_LIST_COLUMNS:
-            val = row.get(col, '')
-            cells.append('<td>' + _html.escape(str(val if val is not None else '')) + '</td>')
-        body.append('<tr>' + ''.join(cells) + '</tr>')
-
-    css = (
-        '<style>'
-        '.ws-user-table{width:100%;border-collapse:collapse;font-size:0.86rem;}'
-        '.ws-user-table th,.ws-user-table td{border:1px solid #d0d7de;padding:6px 8px;text-align:left;}'
-        '.ws-user-table th{background:#f6f8fa;white-space:nowrap;}'
-        '.ws-user-table th a{color:inherit;text-decoration:none;cursor:pointer;}'
-        '.ws-user-table th a:hover{text-decoration:underline;}'
-        '.ws-user-table th.ws-sorted{background:#e8f0fe;}'
-        '.ws-user-table .ws-sort-mark{color:#1a73e8;font-size:0.75rem;}'
-        '.ws-user-table tbody tr:nth-child(even){background:#fafbfc;}'
-        '</style>'
-    )
-    table = (
-        css + '<table class="ws-user-table"><thead><tr>' + ''.join(head)
-        + '</tr></thead><tbody>' + ''.join(body) + '</tbody></table>'
-    )
-    return table, {col: _href(col) for col in USER_LIST_COLUMNS}
 
 
 # ==================== 数据看板 ====================
@@ -587,49 +525,17 @@ def show_user_management():
     st.title("👥 用户管理")
     st.markdown("---")
 
-    # [NEW] 分页状态：user_page 仅由本函数维护，不作为任何 widget 的 key，
-    # 避免 Streamlit 组件状态回写导致翻页失效或反复 rerun。
-    if 'user_page' not in st.session_state:
-        st.session_state.user_page = 1
-    if 'user_list_signature' not in st.session_state:
-        st.session_state.user_list_signature = None
-    # [2026-12-03 / Bug #033] 排序状态由 URL 参数驱动：点真表头 → 链接带 sort_col /
-    # sort_desc 导航回来 → Python 对全量用户排序后再分页。搜索词与每页条数一并写进
-    # 链接，整页导航后不丢失。
-    def _qp_get(key, default):
-        try:
-            value = st.query_params.get(key, default)
-        except Exception:
-            value = default
-        return default if value in (None, '') else value
-
-    _sort_col = str(_qp_get('sort_col', USER_LIST_DEFAULT_SORT_COL))
-    if _sort_col not in USER_LIST_COLUMNS:
-        _sort_col = USER_LIST_DEFAULT_SORT_COL
-    _sort_desc = str(_qp_get('sort_desc', '1')).lower() not in ('0', 'false', 'no')
-    try:
-        _init_size = int(_qp_get('size', 20))
-    except (TypeError, ValueError):
-        _init_size = 20
-    if _init_size not in (10, 20, 50, 100):
-        _init_size = 20
-    _init_q = str(_qp_get('q', ''))
-
+    # [2026-12-06 / Bug #034] 用户列表改用 st.dataframe 直接渲染**全量**用户：
+    # 列头点击是 glide-data-grid 的浏览器内部行为 —— 不触发 Python rerun、不做整页
+    # 导航，因此不会丢侧边栏页面状态（旧版 <a href> 整页导航会退回「数据看板」）。
+    # st.dataframe 自带虚拟滚动，几千行不会卡；分页本身不省任何查询成本
+    # （load_all_users_data() 一次性读全量），故彻底移除分页与 URL 排序参数。
     try:
         # 显示当前数据源信息（调试用）
         st.info(f"📊 当前数据源: {get_data_source()}")
 
-        # 搜索与每页条数
-        col1, col2 = st.columns([3, 1])
-
-        with col1:
-            # URL 回传搜索词：点列头整页导航后搜索条件不丢（key 避免与 URL 值冲突）
-            search_keyword = st.text_input("🔍 搜索用户", value=_init_q,
-                                           placeholder="输入用户ID或用户名")
-
-        with col2:
-            page_size = st.selectbox("每页显示", [10, 20, 50, 100],
-                                     index=[10, 20, 50, 100].index(_init_size))
+        # 搜索（唯一的 Python 侧交互：输入后正常 rerun，页面状态由 Streamlit 保留）
+        search_keyword = st.text_input("🔍 搜索用户", placeholder="输入用户ID或用户名")
 
         # 加载所有用户数据
         with st.spinner("正在从数据库加载用户数据..."):
@@ -647,68 +553,22 @@ def show_user_management():
         all_users = [dict(u, _used_paragraphs=get_used_paragraphs(u))
                      for u in all_users]
 
-        # [NEW] 搜索过滤 + 排序 + 分页（纯逻辑见 filter_sort_paginate_users，便于自动化测试）
+        # [2026-12-06 / Bug #034] 搜索过滤 + 全量排序：page_size 传总数，一次拿回
+        # 全部匹配用户。排序口径仍是 filter_sort_paginate_users 这一唯一实现（测试共用）。
         keyword = (search_keyword or '').strip().lower()
-        page_size = int(page_size)
-
-        # 搜索 / 排序列 / 升降序 / 每页条数变化时，自动回到第 1 页
-        signature = (keyword, _sort_col, _sort_desc, page_size)
-        if st.session_state.user_list_signature != signature:
-            st.session_state.user_list_signature = signature
-            st.session_state.user_page = 1
-
-        users, total, total_pages, current_page, start_idx, end_idx = filter_sort_paginate_users(
-            all_users, keyword, _sort_col, _sort_desc,
-            st.session_state.user_page, page_size
+        total_hint = max(1, len(all_users))
+        users, total, *_ = filter_sort_paginate_users(
+            all_users, keyword, USER_LIST_DEFAULT_SORT_COL, True, 1, total_hint
         )
-        # 页码越界时回写纠正后的页码，保证状态与展示一致
-        st.session_state.user_page = current_page
 
-        st.info(f"共找到 {total} 个用户，第 {current_page}/{total_pages} 页，本页显示第 {start_idx + 1}-{end_idx} 条")
+        st.info(f"共找到 {total} 个用户 —— 点击任意列头即可对全部用户排序，再次点击切换升 / 降序")
 
         if users:
-            # [2026-12-03 / Bug #033] 真 <table> 渲染：列头是 <th><a>，点击写 URL 参数
-            # → 整页导航 → Python 对全量用户重新排序 → 再分页 → 渲染。
-            # 显示行构造集中在 build_user_table_rows（纯函数，测试共用同一实现）。
+            # [2026-12-06 / Bug #034] st.dataframe 全量渲染：列头排序是 glide-data-grid
+            # 的浏览器内部行为，排的就是传给它的全量数据；不 rerun、不跳页、不丢状态。
             user_data = build_user_table_rows(users)
-            table_html, _sort_links = build_user_table_html(
-                user_data, _sort_col, _sort_desc,
-                {'q': keyword, 'size': page_size}
-            )
-            st.html(table_html)
-            st.caption("点击列头按该列对全部用户排序，再点切换升 / 降序；排序作用于全部用户后再分页。")
+            st.dataframe(user_data, use_container_width=True, hide_index=True)
 
-            # ==================== [NEW] 分页控件：上一页 / 下一页 ====================
-            col_prev, col_pageinfo, col_next = st.columns([1, 2, 1])
-
-            with col_prev:
-                if st.button(
-                    "⬅️ 上一页",
-                    key="user_prev_page",
-                    use_container_width=True,
-                    disabled=(current_page <= 1)
-                ):
-                    st.session_state.user_page = current_page - 1
-                    st.rerun()
-
-            with col_pageinfo:
-                st.markdown(
-                    f"<div style='text-align:center; padding-top:0.5rem;'>"
-                    f"第 <b>{current_page}</b> / {total_pages} 页&nbsp;&nbsp;（共 {total} 个用户）"
-                    f"</div>",
-                    unsafe_allow_html=True
-                )
-
-            with col_next:
-                if st.button(
-                    "下一页 ➡️",
-                    key="user_next_page",
-                    use_container_width=True,
-                    disabled=(current_page >= total_pages)
-                ):
-                    st.session_state.user_page = current_page + 1
-                    st.rerun()
-            
             # 用户操作
             st.markdown("### 🔧 用户操作")
             
