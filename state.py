@@ -741,7 +741,15 @@ class AppState:
             'show_download_buttons',
             '_progress_update',
         ]
-        
+
+        # 派生分析缓存的值与签名必须一起清，否则下次只清了值、签名还在，
+        # 界面会误以为缓存命中而拿到空数据（2026-12-05 系统性修复）。
+        from upload_cache import invalidate
+        for _key in ('file_styles_map', 'file_paragraph_counts', 'source_styles',
+                     'file_special_styles_map', 'source_missing_headings',
+                     'template_styles', 'template_style_count'):
+            invalidate(_key)
+
         for key in keys_to_clear:
             if key in st.session_state:
                 del st.session_state[key]

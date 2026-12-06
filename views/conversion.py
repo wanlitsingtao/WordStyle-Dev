@@ -12,6 +12,7 @@ from pathlib import Path
 import streamlit as st
 
 from state import app_state
+import upload_cache
 from ui_theme import render_page_title, render_section_title
 # [2026-11-26] 文件名/时间戳统一为**固定北京时间**（UTC+08:00，软件只面向国内
 # 用户），不再依赖浏览器上报时区，也不再有"首帧拿不到回退 UTC"的中间态。
@@ -268,18 +269,20 @@ def render_conversion_page():
     app_state.set_current_source_files(list(source_files) if source_files else [])
     current_source_files = app_state.get_current_source_files()
 
+    # 上传文件签名：跨 rerun 稳定，文件一变（含同名换文件）立刻不同。
+    # 所有派生结果都按它缓存，详见 upload_cache 模块说明。
+    source_sig = upload_cache.files_signature(current_source_files)
+
     if not current_source_files:
         # 已清空全部上传文件，清理源文档解析缓存，确保内存不残留旧文件的解析内容
         for key in ('file_styles_map', 'file_paragraph_counts', 'source_styles',
-                    'file_special_styles_map'):
-            app_state.delete_key(key)
+                    'file_special_styles_map', 'source_missing_headings'):
+            upload_cache.invalidate(key)
 
     if current_source_files:
-        need_analyze = False
-        current_file_names = [sf.name for sf in current_source_files]
-        analyzed_file_names = list(st.session_state.get('file_styles_map', {}).keys())
-        if not analyzed_file_names or set(current_file_names) != set(analyzed_file_names):
-            need_analyze = True
+        need_analyze = not upload_cache.fresh(
+            'file_styles_map', source_sig, st.session_state.get('file_styles_map'))
+        # 旧缓存缺「表格/图片专属样式」字段时也要重算（见下方原有注释）
         # [2026-10-11] 缺「表格/图片专属样式」分析结果（旧会话缓存）时也重新分析，
         # 保证第3区「不配置表格样式 / 不配置图片样式」两个复选框有数据可用。
         # [2026-10-22] 同理：旧缓存缺 'list_only' 键时重新分析，
@@ -400,15 +403,16 @@ def render_conversion_page():
             progress_bar.progress(1.0)
             status_text.text(f"[OK] 分析完成！耗时: {elapsed:.1f}秒")
 
-            app_state.set_file_styles_map(file_styles_map)
-            app_state.set_file_paragraph_counts(file_paragraph_counts)
-            st.session_state.file_special_styles_map = file_special_styles_map
+            # 值与签名必须成对写：只写值不写签名，下次 rerun 又会重算一遍。
+            upload_cache.save('file_styles_map', source_sig, file_styles_map)
+            upload_cache.save('file_paragraph_counts', source_sig, file_paragraph_counts)
+            upload_cache.save('file_special_styles_map', source_sig, file_special_styles_map)
 
             all_styles = set()
             for styles in file_styles_map.values():
                 all_styles.update(styles)
             all_styles = sorted(list(all_styles))
-            app_state.set_source_styles(all_styles)
+            upload_cache.save('source_styles', source_sig, all_styles)
         else:
             file_styles_map = app_state.get_file_styles_map()
             file_paragraph_counts = st.session_state.get('file_paragraph_counts', {})
@@ -431,8 +435,17 @@ def render_conversion_page():
                     st.error(f"❌ 余额不足！需要 {total_paragraphs:,}，剩余 {user_data.get('paragraphs_remaining', 0):,}")
 
         # P1-1：源文档无标题样式引导提示
+        # 这个检测会重写临时源文件并逐段解析，必须和源文档分析一样按签名缓存；
+        # 否则每次点按钮/删文件都会把源文档再扫一遍（2026-12-05 系统性修复）。
+        missing_map = upload_cache.load('source_missing_headings', source_sig)
+        if missing_map is None:
+            try:
+                missing_map = detect_missing_heading_styles(current_source_files, user_id)
+            except Exception as e:
+                logger.warning(f"标题样式检测失败: {e}")
+                missing_map = {}
+            upload_cache.save('source_missing_headings', source_sig, missing_map)
         try:
-            missing_map = detect_missing_heading_styles(current_source_files, user_id)
             missing_files = [name for name, missing in missing_map.items() if missing]
             if missing_files:
                 st.info(
@@ -451,18 +464,30 @@ def render_conversion_page():
         key="template_uploader",
     )
 
+    template_sig = upload_cache.file_signature(template_file)
+
     if template_file:
-        if 'template_styles' in st.session_state:
-            app_state.delete_key('template_styles')
-            logger.info("[REFRESH] 清除旧模板样式缓存，准备重新解析")
+        # 旧实现每次页面 rerun 都无条件删 template_styles 并重写临时文件，
+        # 于是删源文档 / 点转换 / 点下载都会让模板重新解析一遍（2026-12-05）。
+        # 现在只有「模板真的换了」才失效；签名用 file_id，同名换文件也能识别。
+        template_changed = st.session_state.get('last_template_id') != template_sig
+        if template_changed:
+            upload_cache.invalidate('template_styles')
+            upload_cache.invalidate('template_style_count')
+            st.session_state['last_template_id'] = template_sig
         temp_template = str(TEMP_DIR / f"temp_template_{user_id}.docx")
-        with open(temp_template, 'wb') as f:
-            f.write(template_file.getbuffer())
+        # 转换结束会清理临时文件；文件不在了即使签名没变也要重建
+        if template_changed or not os.path.exists(temp_template):
+            with open(temp_template, 'wb') as f:
+                f.write(template_file.getbuffer())
+            logger.info("[REFRESH] 模板文件变化或临时文件缺失，已重建")
         app_state.set_current_temp_template(temp_template)
         app_state.set_last_template_name(template_file.name)
     else:
         # 模板文件被清空：清理模板路径状态与解析缓存，避免残留旧解析信息
-        for key in ('template_styles', 'current_temp_template', 'last_template_name'):
+        for key in ('template_styles', 'template_style_count'):
+            upload_cache.invalidate(key)
+        for key in ('current_temp_template', 'last_template_name', 'last_template_id'):
             app_state.delete_key(key)
         logger.info("[REFRESH] 模板文件已清空，清理模板解析缓存")
 
@@ -470,10 +495,8 @@ def render_conversion_page():
     last_template_name = app_state.get_last_template_name()
 
     if current_temp_template:
-        need_analyze_template = (
-            'template_styles' not in st.session_state
-            or st.session_state.get('last_template_name') != last_template_name
-        )
+        need_analyze_template = not upload_cache.fresh(
+            'template_styles', template_sig, st.session_state.get('template_styles'))
         template_progress_bar = st.progress(0)
         template_status_text = st.empty()
 
@@ -485,8 +508,7 @@ def render_conversion_page():
             template_styles_list = get_template_styles_list(current_temp_template)
             template_progress_bar.progress(1.0)
             template_status_text.text(f"[OK] 已提取 {len(template_styles_list)} 个可选目标（样式 + 格式变体）！")
-            app_state.set_template_styles(template_styles_list)
-            app_state.set_last_template_name(last_template_name)
+            upload_cache.save('template_styles', template_sig, template_styles_list)
         else:
             template_progress_bar.progress(1.0)
             template_status_text.text("[OK] 已分析完成（使用缓存）")
@@ -502,8 +524,16 @@ def render_conversion_page():
             )
 
         # P1-2：模板样式过多引导提示
+        # count_template_styles 内部也会完整解析模板，同样按签名缓存（0 也是有效值）。
+        style_count = upload_cache.load('template_style_count', template_sig)
+        if style_count is None:
+            try:
+                style_count = count_template_styles(current_temp_template)
+            except Exception as e:
+                logger.warning(f"模板样式统计失败: {e}")
+                style_count = 0
+            upload_cache.save('template_style_count', template_sig, style_count)
         try:
-            style_count = count_template_styles(current_temp_template)
             if style_count > TEMPLATE_STYLE_THRESHOLD:
                 st.info(
                     f"💡 模板包含 {style_count} 种样式（超过 {TEMPLATE_STYLE_THRESHOLD} 种），"

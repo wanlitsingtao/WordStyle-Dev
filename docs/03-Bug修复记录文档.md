@@ -2,6 +2,82 @@
 
 ## Bug 修复记录
 
+### Bug #033: 用户管理列表改用真表头（替换 #032 的列头按钮行）
+
+**日期**: 2026-12-03  
+**严重级别**: 🟡 低（交互体验：#032 用一排按钮替代表头，视觉与常规表格不一致）
+
+**问题**：Bug #032 把排序改成了全量，但做法是「表格上方一排 st.button 列头按钮 +
+静态 st.table」。用户反馈这种按钮行不像真正的表格，体验拉胯；常规网页表格都是直接
+点列头排序。
+
+**修复**（只改 `bid-buddy-dev`，未提交、未同步 pub）：
+1. `admin_web.build_user_table_html()` 生成真 `<table>`，列头是 `<th><a href>`：
+   点列头把 `sort_col / sort_desc` 写进 URL，整页导航回来后服务端读参数重跑。
+   搜索词（q）与每页条数（size）一并写进链接，导航后不丢。
+2. 排序仍走 `filter_sort_paginate_users()` 的**全量排序 → 分页**纯逻辑（单一事实
+   来源，无 JS 复刻）；`build_user_table_rows()` 集中显示口径，UI 与测试共用。
+3. `st.query_params` 读参带非法值回退；上一版按钮行 / `st.table` 全部删除。
+   分页按钮（上一页 / 下一页）保留，仍用 session_state，与排序解耦。
+
+**验证**：`temp/test_admin_user_paging.py` 26 例、`test_admin_user_management_smoke.py`
+17 例、`test_admin_used_paragraphs.py` 31 例全绿；后两者把 `st.html` 桩接入同一
+记录入口，从真实渲染的 HTML 解析行值断言。零新增依赖、无 SQL、无表结构变更。
+
+**边界**：`<a href>` 列头点击后的真实页面跳转无法用本地 Streamlit 桩验证，需上线后
+人工确认一次；本地只验证「HTML 含正确链接 + 服务端能读 URL 参数」。未引入 AgGrid
+等第三方依赖（其排序/筛选/就地编辑能力当前不是需求，且会牵动 requirements 与云端部署）。
+
+---
+
+### Bug #032: 用户管理列表排序只作用于当前页，改为列头按钮驱动的全量排序
+
+**日期**: 2026-11-30  
+**严重级别**: 🟠 中（管理员按列排序后看到的是「本页排序」，全量顺序与分页结果不一致）  
+**影响范围**: `admin_web.py`、`temp/test_admin_user_paging.py`、docs 01/02/03  
+**需求来源**: 用户 2026-11-30「我的用户数据列表需要一个全量数据，你现在针对某列一排序，
+  只是对当前显示的数据进行排序，我需要排序对全量数据排序，不仅限于显示出来的数据」；
+  方案确认为「按钮替代表头」。
+
+**根因**:
+
+1. 列表用 `st.dataframe` 展示，其表头点击排序是**浏览器端交互**，服务器完全收不到
+   点击事件，只能在已传给浏览器的「当前页数据」内重排。代码中 2026-11-17 的注释和
+   提示文案已承认该限制，但只是提示、没有解决。
+2. 原有的「排序方式」下拉框（`filter_sort_paginate_users`）虽然本就是全量排序后分页，
+   但只支持 4 个字段、固定降序；用户习惯直接点表头，下拉框形同虚设。
+3. Streamlit 1.63 的 `st.dataframe` 参数中既无「禁用表头排序」，也无「表头点击回调」，
+   因此无法让原生表头承担服务器排序，只能替换交互形态。
+
+**修复**:
+
+1. 新增 `USER_LIST_COLUMNS`（9 列）与 `USER_LIST_DEFAULT_SORT_COL = "总转换数"`。
+2. 表格上方渲染一排 `st.button` 列头按钮替代表头：点非当前列 → 切列并默认降序；
+   再点当前列 → 切换升 / 降序；当前列带 ▲ / ▼。点击后写
+   `user_sort_col` / `user_sort_desc` 并 `st.rerun()`。
+3. `filter_sort_paginate_users` 签名改为
+   `(all_users, keyword, sort_col, desc, page, page_size)`，排序在**分页之前**作用于
+   全量过滤结果；主键按数值 / 时间 / 字符串三类取值，「总转换数」保留「次数相同按
+   注册时间降序」的历史次级键，`user_id` 作稳定次级键。
+4. 「已用段落」派生值在渲染前对全量数据预填 `_used_paragraphs`
+   （调用 `get_used_paragraphs()`），保证该列排序也基于全量。
+5. 表格改 `st.table`（静态、无客户端表头排序），删除原「排序方式」下拉框与
+   「表头排序只影响当前页」的提示文案。
+6. `signature` 加入排序列与升降序，排序变化自动回第 1 页。
+
+**验证**: `temp/test_admin_user_paging.py` 25 例全绿（原有 19 例通过兼容包装继续调用
+真实实现，新增 `TestFullDatasetSort` 6 例）。核心阳性对照
+`test_sort_applies_to_all_users_before_paging`：默认排序下 u004 在第 2 页，按「余额」
+降序后必须出现在第 1 页；若排序退化为只作用于当前页，该用例必然失败。
+另同步两个 Streamlit 桩测试（`test_admin_used_paragraphs.py` 19 例、
+`test_admin_user_management_smoke.py` 10 例）：补 `st.table` 记录入口，冒烟用例的
+排序改由 `session_state.user_sort_col` 驱动，单独复跑均全绿。
+
+**边界**: 无 SQL、无表结构变更、无数据迁移；`desk/` 未动；只改 `bid-buddy-dev`，
+未同步 pub、未提交。
+
+---
+
 ### Bug #031: 全系统时间统一为固定北京时间（替换 #030 的浏览器时区方案）
 
 **日期**: 2026-11-26（2026-11-30 收尾）  
@@ -6108,3 +6184,129 @@ stdout 上既没有 `OK` 也没有 `FAIL: xxx` → 阴性对照脚本识别不�
 **变更人员**: AI Assistant
 **涉及文件**: `title_preprocessor.py`、`temp/test_title_organize.py`、`docs/01-业务需求文档.md`、`docs/02-系统设计文档.md`、`docs/03-Bug修复记录文档.md`
 **部署状态**: 未提交，由用户手动 commit/push
+
+
+## 2026-12-05（系统性修复）删除源文档 / 点转换 / 点下载都会重新解析模板
+
+### 现象
+
+用户实测：上传源文档解析完 → 上传模板解析完 → 删除源文档，模板卡片下的进度条
+从 0 又跑到 0.5，感觉模板被重新解析了一次。
+
+### 根因（不是单纯的缓存判据写错，而是缺少统一的"上传派生结果缓存"规则）
+
+`views/conversion.py` 旧代码 `if template_file:` 分支里**无条件**执行
+`app_state.delete_key('template_styles')` 并重写临时模板文件。Streamlit 每次交互
+都重跑页面脚本，所以删源文档 / 点转换 / 点下载都会删缓存，
+`need_analyze_template` 随即恒为 True → `get_template_styles_list()` 重读 docx。
+进度条固定写法 0 → 0.5 → 解析 → 1.0，因此用户看到"又跑了一半"。
+
+同类问题还有三处（同一模式的变体）：
+- `detect_missing_heading_styles()`：每次 rerun 都重写临时源文件并逐段扫描；
+- `count_template_styles()`：每次 rerun 都完整解析模板；
+- 源文档缓存只比对文件名，同名换文件识别不出内容变化。
+
+### 系统性修复
+
+| 文件 | 改动 |
+|---|---|
+| `upload_cache.py`（新增） | 统一上传签名（`file_id + name + size`）与 `load/save/invalidate`：值与签名成对读写，签名一致直接复用 |
+| `views/conversion.py` | 源文档四组派生结果、缺标题检测、模板样式列表、模板样式数全部改走 `upload_cache`；模板仅在签名变化或临时文件缺失时重写；删源/删模板时成对清缓存 |
+| `state.py` | `clear_conversion_state()` 同步清理签名键，避免"值没了、签名还在"的脏状态 |
+| `temp/test_upload_cache.py`（新增） | AppTest 真跑转换页，给三个解析函数挂计数器，覆盖 13 条断言 |
+
+### 验证（AppTest，转换引擎/数据库均替换为桩）
+
+| 操作 | 缺标题检测 | 模板样式 | 模板样式数 |
+|---|---|---|---|
+| 上传源文档 | 1 | 0 | 0 |
+| 上传模板 | 1 | **1** | **1** |
+| 删除源文档 | 1 | 1 | 1 |
+| 重传源文档 | 2 | 1 | 1 |
+| 点「开始转换」 | 2 | 1 | 1 |
+| 点「下载文档」 | 2 | 1 | 1 |
+| 同名换模板（不同 `file_id`） | 2 | **2** | **2** |
+| 清空模板后重传 | 2 | **3** | **3** |
+
+- `temp/test_upload_cache.py`：13/13 通过（含"生产数据未被改动"守卫）；
+- 相关回归：`test_format_snapshot` 24 项 0 失败（1 跳过）、`test_style_identify_unify` 10/10、
+  `test_style_map_candidates` OK(1 跳过)、`test_style_mapping_layout` OK、
+  `test_clean_numbering_ui_smoke` 8/8。
+
+**变更时间**: 2026-12-05
+**变更人员**: AI Assistant
+**涉及文件**: `upload_cache.py`、`views/conversion.py`、`state.py`、`temp/test_upload_cache.py`、`temp/_upload_cache_app.py`、`docs/02-系统设计文档.md`、`docs/03-Bug修复记录文档.md`
+**部署状态**: 未提交，由用户手动 commit/push
+
+
+## 2026-12-06（样式精简）点「精简下载」重解析 + 下载入口重复
+
+### 现象
+
+用户实测：① 点击精简下载按钮，程序把已经解析过的文档又重新解析了一遍；
+② 感觉「下载」动作重复（主按钮带 ⬇️ 图标，下面又有一个下载链接）。
+
+### 根因
+
+`components/style_cleanup.py` 是 `@st.fragment`，任何控件交互（切精简方式、点精简、点下载）
+都会重跑函数体；而 `StyleCleaner.analyze_styles()` 与临时文件重写裸放在函数体前段，
+无条件执行 → 每次交互都完整重读 docx。这与 2026-12-05 转换页修掉的是同一类问题，
+当时未接入本组件（清理后需要重分析，语义待确认）。
+
+关于「下载重复」：核对代码后主按钮 `sc_process` 其实是 `st.button`，**并不会触发下载**，
+真正下载的只有下方 `st.download_button` 一个。重复感来自主按钮文案「⬇️ 精简下载」的误导。
+
+### 改动
+
+| 文件 | 改动 |
+|---|---|
+| `components/style_cleanup.py` | 引入 `upload_cache`；分析结果按 `file_signature(uploaded)` 缓存（键 `style_cleanup_analysis`），`sc_last_sig` 记录上次签名；临时文件仅在换文件或缺失时重写；上传清空时成对清缓存。主按钮文案「⬇️ 精简下载」→「🧹 开始精简」，只做精简不下载；下载仍由唯一 `st.download_button` 承担 |
+| `temp/test_style_cleanup_cache.py`（新增） | AppTest 跑真实组件（StyleCleaner 换桩 + TEMP_DIR 隔离），13 项断言：上传解析 1 次 / 切方式·点精简·结果展示均不重解析 / 同名换文件+1 / 清空重传+1 / 下载入口唯一 / 按钮文案无下载字样 |
+| `temp/_style_cleanup_cache_app.py`（新增） | 测试宿主；AppTest 不暴露 fragment 内控件，故只把 `sc_process` 按钮改为读 `_test_click_cleanup` 开关，不改产品代码 |
+| `docs/01`、`docs/02` | 交互与缓存约定、验收清单同步 |
+
+### 验证
+
+- `temp/test_style_cleanup_cache.py`：**13/13** 通过（宿主 chdir 到 temp 目录，本地 SQLite 模式，未连生产库）。
+- 分析次数：上传 1 → 切方式 1 → 点精简 1（精简执行 1 次）→ 结果展示/下载阶段 1；
+  同名换文件 2；清空后重传 3。
+- 全页 `st.download_button(` 出现次数 = 1，主按钮文案已无「下载」。
+
+**变更时间**: 2026-12-06
+**变更人员**: AI Assistant
+**涉及文件**: `components/style_cleanup.py`、`temp/test_style_cleanup_cache.py`、`temp/_style_cleanup_cache_app.py`、`docs/01-业务需求文档.md`、`docs/02-系统设计文档.md`、`docs/03-Bug修复记录文档.md`
+**部署状态**: 未提交，由用户手动 commit/push
+
+
+## 2026-12-06（真机验证补充）样式精简全流程 · 真实 Edge 浏览器 16/16 通过
+
+此前 `temp/test_style_cleanup_cache.py` 13/13 是 AppTest + StyleCleaner 桩，未走真实浏览器/
+真实解析引擎。本轮用 CDP 驱动真实 Edge（headless），在 8534 上跑完整流程取证。
+
+### 验证方式
+- 脚本：`temp/_real_browser_sc.py`（纯 CDP + 已有 websockets，无新依赖）
+- 样本：`test/jsmb.docx`（125 段、110 个样式，真实文档）
+- 截图：`temp/_sc_real_shots/01~05.png`；下载产物：`temp/_sc_real_downloads/样式精简_jsmb.docx`
+
+### 结果（16/16）
+| 验证点 | 实测 |
+|---|---|
+| 切到工具箱 → 模板样式精简 tab | 正常渲染 |
+| 上传真实 docx | 进度条「✅ 分析完成」（非缓存）；统计卡 87 样式 / 可清理 22 |
+| 主按钮文案 | 「🧹 开始精简」，无「⬇️ 精简下载」 |
+| 切精简方式 | 进度条变「✅ 分析完成（使用缓存）」 |
+| 点开始精简 | 仍显示「使用缓存」；「✅ 精简完成！已删除 22 个样式，重指向 16 处引用」 |
+| 下载入口 | `stDownloadButton` 恰好 1 个 |
+| 真实下载 | 生成 `样式精简_jsmb.docx`（261,927 bytes），python-docx 可打开、125 段 |
+| 精简有效性 | 样式数 110 → 88（删 22），使用中 29 个样式全保留，段落数不变 |
+| 换文件 | 进度条回到「✅ 分析完成」（非缓存），重新解析 |
+
+### 观察
+- Streamlit 1.63 的 `st.download_button` 渲染为 `data-testid="stDownloadButton"` 的 div + 内部 button，
+  **不是** `<a download>`；用 a[download] 定位会误判为 0。
+- 大文件（8js3.docx 10647 段）首次解析会跑很久，真机验证要用小样本（jsmb.docx 125 段）。
+
+**变更时间**: 2026-12-06
+**变更人员**: AI Assistant
+**涉及文件**: `temp/_real_browser_sc.py`、`temp/_sc_real_shots/`、`temp/_sc_real_downloads/`
+**部署状态**: 验证脚本与产物在 temp/（gitignored），不提交

@@ -119,6 +119,24 @@
         "failed": 0,
         "paragraphs_charged": 9507,
         "mode": "foreground"
+      },
+      {
+        "time": "2026-12-05 11:42:34",
+        "files": 1,
+        "success": 1,
+        "failed": 0,
+        "paragraphs_charged": "",
+        "cost": 1,
+        "mode": "foreground"
+      },
+      {
+        "time": "2026-12-05 11:48:41",
+        "files": 1,
+        "success": 1,
+        "failed": 0,
+        "paragraphs_charged": "",
+        "cost": 1,
+        "mode": "foreground"
       }
     ],
     "last_free_quota_date": "2026-05-13",

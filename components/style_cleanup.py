@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """
 模板样式精简交互组件（T04 / 工具箱标签：模板样式精简）
-上传分析（总样式/已使用/未使用）+ 精简方式选择 + 样式清单保留/删除单选 + 精简下载。
+上传分析（总样式/已使用/未使用）+ 精简方式选择 + 样式清单保留/删除单选 + 精简与下载。
+分析结果按上传签名缓存（upload_cache），避免每次交互重解析；
+「开始精简」只做精简、不下载，下载统一由下方唯一的 st.download_button 承担。
 分析、精简均带进度条（按真实处理进度节流推进，对齐文档转换页，不静止、不阻塞）。
 """
 import logging
@@ -10,6 +12,7 @@ import time
 
 import streamlit as st
 
+import upload_cache
 from style_cleaner import StyleCleaner
 
 logger = logging.getLogger('WordStyle')
@@ -36,35 +39,56 @@ def render_style_cleanup():
     )
 
     if uploaded is None:
+        # 文件被清空：值与签名一起清掉，不留"签名还在、值没了"的脏状态
+        upload_cache.invalidate('style_cleanup_analysis')
+        st.session_state.pop('sc_last_sig', None)
         st.info("📤 上传模板文档后自动分析样式使用情况。")
         return
 
+    # 上传派生的分析结果按签名缓存（file_id + 文件名 + 字节数）：
+    # @st.fragment 内每次交互（切精简方式、点精简、点下载）都会重跑函数体，
+    # 旧实现把 analyze_styles 裸放在函数体里，于是每次交互都把文档重解析一遍。
+    # 签名一致直接复用，只有换文件（含同名换文件）才重算。
+    sig = upload_cache.file_signature(uploaded)
+    changed = st.session_state.get('sc_last_sig') != sig
+    if changed:
+        upload_cache.invalidate('style_cleanup_analysis')
+        st.session_state['sc_last_sig'] = sig
+
     from config import TEMP_DIR
     temp_path = str(TEMP_DIR / f"temp_style_cleanup_{user_id}.docx")
-    with open(temp_path, 'wb') as f:
-        f.write(uploaded.getbuffer())
+    # 临时文件只在换文件或文件缺失时重写，避免每次 rerun 都覆写磁盘
+    if changed or not os.path.exists(temp_path):
+        with open(temp_path, 'wb') as f:
+            f.write(uploaded.getbuffer())
 
-    # ===== 分析阶段（带进度条）=====
+    # ===== 分析阶段（带进度条；命中缓存则直接显示完成）=====
     analyze_bar = st.progress(0)
     analyze_status = st.empty()
-    _analyze_ts = [0.0]
+    analysis = upload_cache.load('style_cleanup_analysis', sig)
 
-    def _on_analyze_progress(done, total):
-        frac = done / total if total else 0.0
-        _now = time.time()
-        if frac >= 1.0 or _now - _analyze_ts[0] >= 0.1:
-            _analyze_ts[0] = _now
-            analyze_bar.progress(min(frac, 1.0))
-            analyze_status.caption(f"🔍 正在分析样式… {done}/{total} 段")
+    if analysis is None:
+        _analyze_ts = [0.0]
 
-    try:
-        analysis = StyleCleaner.analyze_styles(temp_path, progress_callback=_on_analyze_progress)
-    except Exception as e:
-        st.error(f"❌ 文档解析失败：{e}")
-        return
+        def _on_analyze_progress(done, total):
+            frac = done / total if total else 0.0
+            _now = time.time()
+            if frac >= 1.0 or _now - _analyze_ts[0] >= 0.1:
+                _analyze_ts[0] = _now
+                analyze_bar.progress(min(frac, 1.0))
+                analyze_status.caption(f"🔍 正在分析样式… {done}/{total} 段")
 
-    analyze_bar.progress(1.0)
-    analyze_status.caption("✅ 分析完成")
+        try:
+            analysis = StyleCleaner.analyze_styles(temp_path, progress_callback=_on_analyze_progress)
+        except Exception as e:
+            st.error(f"❌ 文档解析失败：{e}")
+            return
+        upload_cache.save('style_cleanup_analysis', sig, analysis)
+        analyze_bar.progress(1.0)
+        analyze_status.caption("✅ 分析完成")
+    else:
+        analyze_bar.progress(1.0)
+        analyze_status.caption("✅ 分析完成（使用缓存）")
 
     styles = analysis.get("styles", [])
     # 「总样式」= 清单条目总数（真实样式 + 快照），与下方清单长度一致；
@@ -130,7 +154,9 @@ def render_style_cleanup():
 
     st.markdown("---")
 
-    # 精简方式选择（单选）+ 精简下载按钮
+    # 精简方式选择（单选）+ 精简按钮
+    # 按钮只做精简、不下载；下载统一走下方唯一的 st.download_button，
+    # 与转换页「开始转换 → 下载」的交互保持一致（2026-12-06）。
     mode_row = st.columns([3, 1.5])
     with mode_row[0]:
         mode = st.radio(
@@ -141,7 +167,7 @@ def render_style_cleanup():
         )
     with mode_row[1]:
         do_cleanup = st.button(
-            "⬇️ 精简下载",
+            "🧹 开始精简",
             key="sc_process",
             type="primary",
             use_container_width=True,
@@ -164,7 +190,7 @@ def render_style_cleanup():
 
     delete_map = st.session_state.style_cleanup_delete
 
-    # 精简执行 + 下载结果：紧跟"精简下载"按钮下方展示，避免用户误以为没有反应
+    # 精简执行 + 下载结果：紧跟"开始精简"按钮下方展示，避免用户误以为没有反应
     if do_cleanup:
         if mode == "删除全部未使用":
             delete_ids = [
