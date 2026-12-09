@@ -36,6 +36,34 @@ HEADING_PATTERN = re.compile(r'^\s*(\d+(?:\.\d+)*)[ \t\u3000\xa0]+([^\t]*)$')
 # 排除 "5.1.10信息化管理\t175" 这类目录行）。
 HEADING_PATTERN_NOSEP = re.compile(r'^\s*(\d+(?:\.\d+){2,})([^\d\s\t].*)$')
 
+# [2026-12-09] 无空格「两级」编号标题：`3.1安装` / `2.1本项目供货范围` 这类。
+# 原 NOSEP 只认三级以上，是因为两级无空格会撞上 `3.5万元/台`、`2.4G天线` 这类
+# 数值+单位。这里单独放宽两级，但把首字符限定为中文，并由 _NOSEP_UNIT_PREFIX
+# 挡掉常见量词/单位前缀；三/四级仍走原 HEADING_PATTERN_NOSEP，不受影响。
+NOSEP_LEVEL2_PATTERN = re.compile(r'^\s*(\d+\.\d+)([\u4e00-\u9fff][^\t]*)$')
+_NOSEP_UNIT_PREFIX = re.compile(
+    r'^(万元|万|亿元|亿|千|百|十|元|角|分|米|厘米|毫米|km|cm|mm|kg|g|G|M|T|kW|W|V|A|%|℃)')
+
+
+def match_heading_number(line: str):
+    """统一编号匹配入口：数字后有空白 → 任意级数；无空格 → 三级以上或受控两级。
+
+    为什么收成一个函数（2026-12-09）：识别阶段与分类第二阶段各有一次
+    `HEADING_PATTERN.match(...) or HEADING_PATTERN_NOSEP.match(...)`，
+    两处口径必须一致，否则会出现"第一阶段没识别、第二阶段补判"的错位。
+    返回 re.Match 或 None，调用方仍用 group(1)/group(2)。
+    """
+    m = HEADING_PATTERN.match(line)
+    if m:
+        return m
+    m = HEADING_PATTERN_NOSEP.match(line)
+    if m:
+        return m
+    m = NOSEP_LEVEL2_PATTERN.match(line)
+    if m and not _NOSEP_UNIT_PREFIX.match(m.group(2)):
+        return m
+    return None
+
 # 纯日期行（"2024 年 6 月"、"2024年6月30日"、"2024 年"）。
 # 为什么要单独排除（2026-11-11 用户实测反馈）：`HEADING_PATTERN` 把行首数字当编号，
 # "2024 年 6 月" 因此被切成「编号 2024 + 标题文字 年 6 月」——内容首字符是"年"，
@@ -57,6 +85,79 @@ CHAPTER_PATTERN = re.compile(r'^\s*(第[一二三四五六七八九十百\d]+章
 # 这类引导句以句号结尾，但确实是节内条目；而真正的正文条款通常是一段更长的多句文字。
 # 45 字是实测分界：`test/混合标题.docx` 中 5 条候选全部 ≤38 字，其余长条款均超此线。
 SHORT_SENTENCE_MAX = 45
+
+# [2026-12-08] 手打「单级数字正文列表」整组排除（用户实测反馈）：
+# 识别阶段 HEADING_PATTERN 要求数字后必须有空白，于是 `1设备生产`、`2设备监造`
+# 不进候选，作者多敲一个空格的 `3 制作` 却进了候选、还默认勾选「转标题」。
+# 三行本是同一组列表项，不能只因空格差异单独挑一条。
+# 下面三条正则只用来「找列表组」，不参与标题级别推断：
+#   · 组首：行首单级纯数字（有无空格都算），正文首字符不能是数字/分隔符
+#     （排除 `3.1`、`（1）`、`1)`、`2024 年 6 月`）；
+#   · 子项：紧邻的 `（1）（2）` 说明这组是条款枚举；
+#   · 子标题：紧邻的 `3.1` 说明这组是章节号（保护 `1 概述`/`2 要求`）。
+_TEXT_LIST_ITEM_PATTERN = re.compile(
+    r'^\s*(\d{1,3})[ \t\u3000\xa0]*([^\d\s.．、)）\]】].*)$')
+_TEXT_LIST_CHILD_PATTERN = re.compile(r'^\s*[（(]\s*\d+\s*[）)]')
+_TEXT_LIST_SUBHEAD_PATTERN = re.compile(r'^\s*(\d+)[.．]\d+')
+
+
+def _text_list_item_indices(texts: List[str]) -> set:
+    """返回「手打单级数字正文列表」整组的段落索引集合。
+
+    为什么放在第二阶段入口而不是塞进 `_split_number`：`_split_number` 是逐段
+    纯函数，看不到上下文；而「同组连续性」必须跨段落判断。第一阶段已有自己的
+    单级编号连续性判据（`_has_child`），但分类阶段的第二遍扫描是「没进标题结果
+    就无条件补判」，把第一阶段正确排除的 `3 制作` 又捞了回来 —— 修在这里。
+    为什么只补第二阶段（2026-12-08 实测）：`3 制作` 不在 detect_headings 结果里，
+    只在 classify_headings 里出现，第一阶段无需改动，改了反而扩大回归面。
+
+    判据（保守，宁可少排除）：
+        1. 行首单级纯数字 1/2/3，有无空格都算；正文首字符不能是数字/分隔符；
+        2. 按文档顺序，序号连续（1→2→3）的归为一组；单条也单独判（2026-12-08
+           第二轮：`2 人员配置要求` 前后无相邻单级编号，但紧跟 `（1）一般要求`）；
+        3. 组内任一编号的**紧邻下一个非空段落**是 `（1）（2）` 列表子项 →
+           整组是正文条款列表，排除；
+        4. 若紧邻下一段是该编号的多级子标题（`3.1`）→ 视为章节组，保留。
+           只看紧邻段，避免把远处别的章节的 `（10）` 误当成本组子项。
+    """
+    singles = []
+    for idx, raw in enumerate(texts):
+        first = raw.split('\n', 1)[0] if raw else ''
+        m = _TEXT_LIST_ITEM_PATTERN.match(first)
+        if m:
+            singles.append((idx, int(m.group(1))))
+
+    groups: List[List[tuple]] = []
+    for item in singles:
+        if groups and groups[-1][-1][1] + 1 == item[1]:
+            groups[-1].append(item)
+        else:
+            groups.append([item])
+
+    excluded = set()
+    for group in groups:
+        # [2026-12-08 第二轮] 单条也判：青岛文档 `1.14 项目管理` 下的
+        # `2 人员配置要求` 前后没有相邻单级编号（前一条是 1.14.1、后一条在
+        # 别的章节），但紧跟 `（1）一般要求`，本质是条款列表不是标题。
+        # 上一版要求 len>=2 成组才排除，把它漏掉了。
+        is_list = False
+        is_chapter = False
+        for idx, seq in group:
+            nxt = ''
+            for j in range(idx + 1, min(idx + 4, len(texts))):
+                if texts[j].strip():
+                    nxt = texts[j].split('\n', 1)[0].strip()
+                    break
+            if _TEXT_LIST_CHILD_PATTERN.match(nxt):
+                is_list = True
+            m = _TEXT_LIST_SUBHEAD_PATTERN.match(nxt)
+            if m and int(m.group(1)) == seq:
+                is_chapter = True
+        if is_list and not is_chapter:
+            for idx, _ in group:
+                excluded.add(idx)
+    return excluded
+
 
 # 已有标题样式名 -> 大纲级别
 HEADING_STYLE_LEVELS = {
@@ -400,8 +501,13 @@ def _body_clause_reason(content: str, text: str = '') -> Optional[str]:
     t = (text or '').strip()
     if not c:
         return None
+    # [2026-12-08] 行尾冒号 + 短标签 → 小标题，不算正文特征。
+    # 用户实测 `功能简介：` / `规格说明：` / `制作说明：` 被判疑似条款；
+    # 冒号规则本是为 `1.1.1招标人：见投标须知前附表。` 这种冒号后带解释的正文设计的，
+    # 不能把冒号后无内容的短标签也扫进去。判定：冒号在结尾且整段 ≤10 字。
     if '：' in c or ':' in c:
-        return '含冒号，多为定义/缩略语列表'
+        if not (c[-1:] in ('：', ':') and len(c) <= 10):
+            return '含冒号，多为定义/缩略语列表'
     if c[-1:] in '。；' and len(c) > SHORT_SENTENCE_MAX:
         return '句子结尾的正文，不是标题'
     if _looks_like_body(c):
@@ -569,6 +675,60 @@ def _inherit_suspect_from_prev_sibling(items: List[Dict]) -> List[int]:
             '编号连续、同组条款，本条的短文本不单独按标题处理，建议保持不动、人工确认',
         ]
         changed.append(it['index'])
+    return changed
+
+
+def _mark_embedded_number_break(items: List[Dict]) -> List[int]:
+    """识别「嵌入断裂段」：编号前缀 A → B → A，中间段判为疑似条款。
+
+    用户 2026-12-09 拍板的规则。真实样本（青岛5号线技术要求.docx）：
+        `1.15.3 安装管理` → `3.1安装`/`3.2安装督导`/`3.3测试` → `1.15.4 调试`
+    这三条嵌在 1.15.3 内部，编号前缀却从 1 突变到 3 又跳回 1；当前还被建议
+    转成 H2（比包裹它的 1.15.3 的 H3 还高一级），一键转换会打乱大纲。
+    同类还有 `26.17 设计及联络…`（前后都是 1.x 段）。
+
+    为什么不用「父级编号缺失」判据（实测会大面积误伤）：
+        全文 38 条父级缺失的多级编号里，35 条是正常章节标题（1.1、2.1…
+        父级「1」「2」本来就没有独立标题行），只有 3 条是真错乱。
+        「前后段前缀相同、中间段前缀不同」才是「嵌入」的可靠特征。
+
+    只做「漏检 → 疑似条款」单向改判；已是正常标题/误套/正文条款的一概不动，
+    已经是疑似条款的也不重复处理。中间段超过 5 条时跳过，避免把正常大段
+    （如分章节各自从 1 编号的文档里 1.x → 2.x → 1.x）误判。
+
+    返回被改判的 index 列表（供测试与日志断言）。
+    """
+    numbered = [it for it in items if '.' in (it.get('number') or '')]
+    runs = []  # [(prefix, start_pos, end_pos)]，按文档顺序连续同前缀
+    for pos, it in enumerate(numbered):
+        prefix = it['number'].split('.')[0]
+        if runs and runs[-1][0] == prefix:
+            runs[-1] = (prefix, runs[-1][1], pos)
+        else:
+            runs.append((prefix, pos, pos))
+
+    changed: List[int] = []
+    for k in range(1, len(runs) - 1):
+        prev_prefix, _, _ = runs[k - 1]
+        cur_prefix, start, end = runs[k]
+        next_prefix, _, _ = runs[k + 1]
+        if prev_prefix != next_prefix or cur_prefix == prev_prefix:
+            continue
+        if end - start + 1 > 5:
+            continue
+        for it in numbered[start:end + 1]:
+            if it.get('category') != CATEGORY_MISSING:
+                continue
+            it['category'] = CATEGORY_SUSPECT
+            it['suggestion'] = ACTION_KEEP
+            it['confidence'] = 'medium'
+            # 整组覆盖：原「转标题」依据会与最终建议矛盾。
+            it['reasons'] = [
+                '带标题编号但没有标题格式（无标题样式、无大纲级别）',
+                f'编号前缀「{cur_prefix}」与上下文「{prev_prefix}」断裂（前后段均为「{prev_prefix}」）',
+                '编号错乱、位置可疑，建议保持不动、人工确认',
+            ]
+            changed.append(it['index'])
     return changed
 
 
@@ -803,8 +963,7 @@ class TitlePreprocessor:
             # 详见 _DATE_ONLY_PATTERN 的说明。识别/分类两阶段都从这里过，只需拦一次。
             if _DATE_ONLY_PATTERN.match(first_line):
                 continue
-            m = (HEADING_PATTERN.match(first_line)
-                 or HEADING_PATTERN_NOSEP.match(first_line))
+            m = match_heading_number(first_line)
             if not m:
                 continue
             number_part = m.group(1)
@@ -1115,8 +1274,7 @@ class TitlePreprocessor:
         # 返回 None 后，调用方的 `number is None` 分支会把它当普通正文跳过（非标题格式时）。
         if _DATE_ONLY_PATTERN.match(first_line):
             return None, raw.strip(), raw.strip()
-        m = (HEADING_PATTERN.match(first_line)
-             or HEADING_PATTERN_NOSEP.match(first_line))
+        m = match_heading_number(first_line)
         if m:
             return m.group(1), m.group(2).strip(), first_line.strip()
         m = CHAPTER_PATTERN.match(first_line)
@@ -1148,6 +1306,11 @@ class TitlePreprocessor:
 
         index = _StyleIndex(doc)
         texts = [p.text for p in paragraphs]
+        # [2026-12-08] 手打单级数字列表整组排除：既拦第一阶段的候选，也拦第二阶段
+        # 的补判。`1 质保期…`/`2 系统质量保证` 这类条款组第一阶段凭远处的 1.x
+        # 被当成标题组收进来，靠第二阶段的拦截够不到，必须在 heads 上同步过滤。
+        list_item_idx = _text_list_item_indices(texts)
+        heads = [h for h in heads if h['index'] not in list_item_idx]
         resolver = _AutoNumberingResolver(doc)
         auto_info: Dict[int, Dict] = {}
         for i, para in enumerate(paragraphs):
@@ -1267,16 +1430,24 @@ class TitlePreprocessor:
         # 第二阶段：识别"没进标题结果"的段落 —— 漏检的深级编号、被误套标题样式的
         # 正文、以及带编号的正文长句。这里不再有"丢弃"，只有分类。
         head_idx = {h['index'] for h in heads}
+        # [2026-12-08] 手打单级数字列表（1设备生产 / 2设备监造 / 3 制作）整组排除：
+        # 第一阶段已正确挡住前两条，但这里「没进标题结果就补判」会把多敲了空格的
+        # `3 制作` 捞回来判漏检。按同组连续性整组排除，不能只因空格差异挑一条。
         for idx, para in enumerate(paragraphs):
             if progress_callback and idx % 25 == 0:
                 progress_callback(45 + int(55 * idx / total), 100)
-            if idx in head_idx:
+            if idx in head_idx or idx in list_item_idx:
                 continue
             text = texts[idx].strip()
             if not text:
                 continue
             number, content, display = TitlePreprocessor._split_number(
                 texts[idx], auto_info.get(idx))
+            # [2026-12-08] 空内容跳过：`1.14.2 ` 这种只有编号、没有文字的占位段落，
+            # 第一阶段因 `if not content` 已拦掉，第二阶段却漏判成「深级编号 +
+            # 标题式短文本」（len('')=0 也满足 <=45），脚本里一并收窄。
+            if not content.strip():
+                continue
             if content and '\t' in content:
                 # 多列行（目录行、表格行）：`第一章  致投标人\t1`、`1.1 线路\t12`。
                 # 它们不是标题候选，也不该占「疑似条款」的名额 —— 直接不收。
@@ -1363,6 +1534,9 @@ class TitlePreprocessor:
         # 「上一条」指文档顺序上的上一条同父级编号候选，不是判定过程中的上一条。
         # 放在分类完成之后而不是塞进 `_classify_non_heading()`：那个函数是逐条
         # 纯函数、被两个阶段共用，加状态会让两阶段口径重新分叉。
+        # 2026-12-09 先跑「嵌入断裂段」再跑「同父级继承」：断裂段改判后的条目
+        # 会成为后续条目的锚点，顺序反过来会让链式继承漏判。
+        _mark_embedded_number_break(items)
         _inherit_suspect_from_prev_sibling(items)
 
         for it in items:
