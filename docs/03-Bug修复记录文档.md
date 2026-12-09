@@ -2,6 +2,68 @@
 
 ## Bug 修复记录
 
+### Bug #037: 样式精简后仍残留大量「正文 Char」等字符样式 —— 引擎只认段落样式
+
+**日期**: 2026-12-09  
+**严重级别**: 🔴 高（精简功能对真实模板几乎无效：实测 345 个样式只报 1 个可清理）
+
+**问题**：用户提供的精简后文档（`附件1：技术要求.docx`）中仍有大量
+「正文 Char」「正文缩进 Char」「正文文本 字符」等样式。诊断发现文档共 345 个样式：
+段落 23 / 字符 318 / 表格 3 / 列表 1；字符样式**没有任何 run 的 `rStyle` 引用**，
+但 `analyze_styles()` 只统计 `WD_STYLE_TYPE.PARAGRAPH`，这些样式既进不了清单，
+也永远不会被删除（`cleanable` 仅 1）。
+
+**根因**：`style_cleaner.analyze_styles` 沿用「样式映射下拉」的口径
+（`common.collect_template_style_names` 只返回段落样式 + 快照），把「和映射下拉一致」
+误当成「精简也只需段落样式」。样式映射的转换目标确实只用段落样式，但样式精简
+必须覆盖文档里全部样式类型，才能精确判断哪些在用、哪些可删。
+
+**修复**（只改 `bid-buddy-dev`，未提交、未同步 pub）：
+1. `StyleCleaner._count_style_usage()`：一次遍历正文 + 页眉页脚的 `w:pStyle` /
+   `w:rStyle` / `w:tblStyle`，按 styleId 计数（不再逐段调用 `paragraph.style`）。
+2. `analyze_styles()` 清单覆盖四类样式：段落按 `real_names` 同序在前，
+   字符 → 表格 → 列表按名称排在后面，快照最后；指标 `used/unused/cleanable`
+   改按全类型统计。新增 `total_all_styles` / `type_counts`；
+   `total` 保持段落数不变（转换页 `count_template_styles` 沿用）。
+3. 界面：`总样式` 显示全部真实样式 + 快照并分类型列数；非段落样式名后标
+   `〔字符〕` / `〔表格〕` / `〔列表〕`；旧文案「两处清单完全一致」改为
+   「精简清单是映射清单的超集」。
+4. `cleanup_styles()` 无需改（本就按 styleId 删任意类型），实测可删 323 个样式。
+
+**验证**：真实样本上 `cleanable` 从 1 → 323；清理后段落数/表格数/全文文本不变、
+在用样式全保留、未新增悬空引用（原文件页眉页脚指向 `Header`/`Footer` 的悬空引用
+保持原样）。`temp/test_style_cleanup_all_types.py` 6 例 +
+`test_style_cleanup_kept_filter.py` 17 例 + `test_style_cleanup_cache.py` 13 项 +
+`test_style_identify_unify.py` 10 例全绿；后者旧契约「两处清单逐项相等」按新需求
+改为「段落/快照子集同序、精简清单为超集」。大清单渲染实测 1.3~1.8 秒，无需分页。
+
+**边界**：只读用户文档，未改动原件；无新增依赖、无 SQL、无表结构变更。
+
+---
+
+### Bug #036: 模板样式精简新增「显示保留样式」复选框（新需求）
+
+**日期**: 2026-12-09  
+**类型**: 🟢 新需求（界面筛选）
+
+**需求**：样式精简的「自定义配置」清单增加复选框，勾选后只显示操作为「保留」的内容。
+
+**实现**（只改 `bid-buddy-dev`，未提交、未同步 pub）：
+1. `components/style_cleanup.py` 新增纯函数
+   `visible_styles_when_kept_only(styles, delete_map, kept_only)`：未勾选返回全部；
+   勾选后只留 `delete_map[style_id] is False` 的真实样式行。快照操作列是「不可删除」，
+   按字面不算「保留」，勾选后隐藏。
+2. 清单上方加 `st.checkbox("显示保留样式", key="sc_show_kept_only")`，默认不勾选；
+   渲染循环遍历筛选后的 `visible_styles`，空结果显示 info 提示，caption 说明
+   「实际精简范围不变」。
+3. 筛选只改显示：`delete_map` 与 `delete_ids` 不变，隐藏的删除项照旧会被删。
+
+**验证**：`temp/test_style_cleanup_kept_filter.py` 17 例全绿（真实纯函数 + UI 契约 +
+AppTest 勾选后精简删除数不变）；`test_style_cleanup_cache.py`（13 项）、
+`test_style_identify_unify.py`（10 例）回归全绿。
+
+---
+
 ### Bug #035: 数据看板新增用户增长趋势图（新需求）
 
 **日期**: 2026-12-06  

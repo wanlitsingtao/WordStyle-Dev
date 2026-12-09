@@ -79,6 +79,43 @@ class StyleCleaner:
         return counts
 
     @staticmethod
+    def _count_style_usage(doc):
+        """一次遍历统计**全部样式类型**的真实引用（pStyle / rStyle / tblStyle）。
+
+        [2026-12-09] 旧实现逐段调用 paragraph.style 只认段落样式，字符样式
+        （如「正文 Char」）永远 usage=0，且根本不进清单。这里按 styleId 直接扫
+        XML 引用点，正文 + 页眉页脚都覆盖，避免重复 python-docx 的线性查找。
+        """
+        usage = {}
+        roots = []
+        try:
+            roots.append(doc.element.body)
+        except Exception:
+            pass
+        try:
+            for section in doc.sections:
+                for attr in ('header', 'footer', 'first_page_header',
+                             'first_page_footer', 'even_page_header', 'even_page_footer'):
+                    try:
+                        part = getattr(section, attr, None)
+                        elem = getattr(part, '_element', None)
+                        if elem is not None:
+                            roots.append(elem)
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+        tags = (qn('w:pStyle'), qn('w:rStyle'), qn('w:tblStyle'))
+        for root in roots:
+            for el in root.iter():
+                if el.tag in tags:
+                    sid = el.get(qn('w:val'))
+                    if sid:
+                        usage[sid] = usage.get(sid, 0) + 1
+        return usage
+
+    @staticmethod
     def analyze_styles(docx_file, progress_callback=None) -> Dict:
         """分析模板文档样式及使用次数。
 
@@ -121,67 +158,76 @@ class StyleCleaner:
         real_names, snapshot_names = collect_template_style_names(doc)
         snapshots = extract_template_format_snapshots(doc)
 
-        # 统计使用次数（按 style_id）—— 段落扫描与快照提取共用同一实现
-        usage = {}
+        # 使用次数：全类型样式按 XML 引用点一次统计（段落 / 字符 / 表格）。
+        # 段落扫描仍保留，只为快照使用次数与进度条服务。
+        usage = StyleCleaner._count_style_usage(doc)
         paragraphs = StyleCleaner._iter_all_paragraphs(doc)
         total_paras = len(paragraphs)
-        for i, para in enumerate(paragraphs):
-            if progress_callback:
+        if progress_callback:
+            for i, _ in enumerate(paragraphs):
                 progress_callback(i + 1, max(total_paras, 1))
-            try:
-                para_style = para.style
-            except Exception:
-                para_style = None
-            if para_style is not None:
-                sid = para_style.style_id
-                if sid:
-                    usage[sid] = usage.get(sid, 0) + 1
 
         # 快照条目的「使用次数」= 该「样式 + 直接格式」组合在文档里出现的段落数
         # （与真实样式统计共用同一批段落，算出的名字与快照清单逐字一致）
         snap_usage = (StyleCleaner._count_snapshot_usage(doc, paragraphs)
                       if snapshot_names else {})
 
-        # 与文档转换模块一致：仅统计模板中的"段落样式且有名"
-        # （见 doc_converter.get_template_styles / components.upload.get_template_styles_list）。
-        # 真实段落样式：按共用识别的排序输出（与样式映射下拉框同序）；
-        # 同名多条样式按样式表原顺序逐个保留，不丢条目。
-        by_name = {}
+        # [2026-12-09] 全类型识别：段落 / 字符 / 表格 / 列表全部进清单。
+        # 段落样式仍按 common.collect_template_style_names 的顺序（与映射下拉一致），
+        # 其余类型按「字符→表格→列表 + 名称」排列；同名多条按样式表原顺序保留。
+        # 注意样式映射下拉仍只列段落样式 + 快照（转换目标不能混字符样式），
+        # 两边清单不再"完全一致"，精简清单是它的超集。
+        paragraph_by_name = {}
+        all_styles = []
         for style in doc.styles:
             try:
                 stype = style.type
             except Exception:
                 stype = None
-            if stype != WD_STYLE_TYPE.PARAGRAPH:
-                continue
             name = style.name or ""
-            if not name:
+            sid = style.style_id
+            if not sid or not name:
                 continue
-            by_name.setdefault(name, []).append(style)
+            all_styles.append((style, stype, name))
+            if stype == WD_STYLE_TYPE.PARAGRAPH:
+                paragraph_by_name.setdefault(name, []).append(style)
+
+        ordered = []
+        seen_ids = set()
+        for name in real_names:
+            for style in paragraph_by_name.get(name, []):
+                if style.style_id not in seen_ids:
+                    seen_ids.add(style.style_id)
+                    ordered.append(style)
+        type_order = {
+            WD_STYLE_TYPE.CHARACTER: 1,
+            WD_STYLE_TYPE.TABLE: 2,
+            WD_STYLE_TYPE.LIST: 3,
+        }
+        others = [t for t in all_styles if t[0].style_id not in seen_ids]
+        others.sort(key=lambda t: (type_order.get(t[1], 9), t[2]))
+        ordered.extend(t[0] for t in others)
 
         styles = []
-        for name in real_names:
-            for style in by_name.get(name, []):
-                try:
-                    stype = style.type
-                except Exception:
-                    stype = None
-                type_label = STYLE_TYPE_LABELS.get(stype, "未知")
-                sid = style.style_id
-                is_builtin = bool(getattr(style, 'builtin', False))
-                count = usage.get(sid, 0)
-                # 最小保留集：仅内置且属于必需样式的才默认保护，
-                # 其余内置样式若未使用也可清理。
-                protected = is_builtin and (name in ESSENTIAL_STYLE_NAMES)
-                styles.append({
-                    "style_id": sid,
-                    "name": name,
-                    "type": type_label,
-                    "usage_count": count,
-                    "builtin": is_builtin,
-                    "protected": protected,
-                    "snapshot": False,
-                })
+        for style in ordered:
+            stype = style.type
+            name = style.name or ""
+            sid = style.style_id
+            type_label = STYLE_TYPE_LABELS.get(stype, "未知")
+            is_builtin = bool(getattr(style, 'builtin', False))
+            count = usage.get(sid, 0)
+            # 最小保留集：仅内置且属于必需样式的才默认保护，
+            # 其余内置样式若未使用也可清理。
+            protected = is_builtin and (name in ESSENTIAL_STYLE_NAMES)
+            styles.append({
+                "style_id": sid,
+                "name": name,
+                "type": type_label,
+                "usage_count": count,
+                "builtin": is_builtin,
+                "protected": protected,
+                "snapshot": False,
+            })
 
         # 「样式 + 直接格式」快照条目：与样式映射下拉框一致，统一排在真实样式之后。
         # 快照不是文档里的真实样式（没有 styleId），无法删除，
@@ -200,14 +246,12 @@ class StyleCleaner:
                 "base_style": snap.get("style") or "",
             })
 
-        # 指标口径（[2026-10-06] 定稿）：
-        #   · total / builtin_count / custom_count / used / unused / cleanable
-        #     —— **只统计真实样式**，这样既有调用方（components.upload.count_template_styles
-        #        的「模板样式数」、转换页引导提示）语义不变；
-        #   · snapshot_count —— 快照条目单列；
-        #   · total_with_snapshot —— 清单条目总数（真实样式 + 快照），
-        #     样式精简模块的「总样式」卡片用它，这样「总样式 = 自定义 + 内置 + 快照」
-        #     与界面上那份清单的长度一致。
+        # 指标口径（[2026-12-09] 调整为全类型）：
+        #   · total —— **仅段落样式数**，保持 components.upload.count_template_styles
+        #     的「模板样式数」与转换页引导提示语义不变（兼容字段，勿改为全类型）；
+        #   · total_all_styles —— 全部真实样式数（段落+字符+表格+列表），精简界面用；
+        #   · total_with_snapshot —— 界面清单条目总数 = 全部真实样式 + 快照；
+        #   · used / unused / cleanable —— 全类型统计，快照不参与。
         real_styles = [s for s in styles if not s.get("snapshot")]
         used_count = sum(1 for s in real_styles if s["usage_count"] > 0)
         builtin_count = sum(1 for s in real_styles if s["builtin"])
@@ -216,9 +260,15 @@ class StyleCleaner:
             1 for s in real_styles
             if s["usage_count"] == 0 and not s["protected"]
         )
+        type_counts = {
+            label: sum(1 for s in real_styles if s["type"] == label)
+            for label in STYLE_TYPE_LABELS.values()
+        }
         return {
-            "total": len(real_styles),
+            "total": sum(1 for s in real_styles if s["type"] == STYLE_TYPE_LABELS[WD_STYLE_TYPE.PARAGRAPH]),
+            "total_all_styles": len(real_styles),
             "total_with_snapshot": len(styles),
+            "type_counts": type_counts,
             "builtin_count": builtin_count,
             "custom_count": len(real_styles) - builtin_count,
             "used": used_count,

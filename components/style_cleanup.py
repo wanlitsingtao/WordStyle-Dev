@@ -18,6 +18,22 @@ from style_cleaner import StyleCleaner
 logger = logging.getLogger('WordStyle')
 
 
+def visible_styles_when_kept_only(styles, delete_map, kept_only):
+    """按「显示保留样式」开关筛出清单要显示的行（纯函数，不含 Streamlit 依赖）。
+
+    只有「操作」列真的显示为「保留」的行才算保留：
+      - 快照行显示「不可删除」，不是保留 → 勾选后隐藏；
+      - delete_map 记的是该行的删除选择，False 即操作为保留。
+    未勾选时原样返回全部行（顺序不变）。筛选只影响显示，delete_map 本身不改。
+    """
+    if not kept_only:
+        return list(styles or [])
+    return [
+        s for s in (styles or [])
+        if not s.get('snapshot') and not delete_map.get(s['style_id'], False)
+    ]
+
+
 @st.fragment
 def render_style_cleanup():
     """渲染样式精简交互区（@st.fragment 局部刷新）。"""
@@ -26,8 +42,9 @@ def render_style_cleanup():
         "仅保留实际使用的样式，降低样式映射配置复杂度。"
     )
     st.caption(
-        "样式清单与「📊 配置样式映射」的模板样式列表同源同序（真实段落样式 + "
-        "「样式 + 直接格式」快照），两处看到的条目完全一致。"
+        "清单覆盖模板全部样式类型（段落 / 字符 / 表格 / 列表），再加"
+        "「样式 + 直接格式」快照。其中段落样式与快照同「📊 配置样式映射」下拉"
+        "同源同序；字符 / 表格 / 列表样式仅在精简清单中出现（转换目标仍只用段落样式）。"
     )
 
     user_id = st.session_state.get('user_id', 'default')
@@ -148,8 +165,12 @@ def render_style_cleanup():
             )
 
     st.caption(
-        f"总样式 = 真实样式 {analysis.get('total', 0)} + 格式快照 {snapshot_count}；"
-        "「使用 / 未使用 / 可清理」只统计真实样式（快照不可删除）。"
+        f"总样式 = 全部真实样式 {analysis.get('total_all_styles', analysis.get('total', 0))}"
+        f" + 格式快照 {snapshot_count}（段落 {analysis.get('type_counts', {}).get('段落', 0)} / "
+        f"字符 {analysis.get('type_counts', {}).get('字符', 0)} / "
+        f"表格 {analysis.get('type_counts', {}).get('表格', 0)} / "
+        f"列表 {analysis.get('type_counts', {}).get('列表', 0)}）；"
+        "「使用 / 未使用 / 可清理」统计全部真实样式，快照不可删除。"
     )
 
     st.markdown("---")
@@ -257,54 +278,75 @@ def render_style_cleanup():
         st.markdown("---")
         if snapshot_count:
             st.caption(
-                f"清单与「样式映射」一致：真实样式在前，其后是 {snapshot_count} 个"
+                f"真实样式在前（段落 → 字符 → 表格 → 列表），其后是 {snapshot_count} 个"
                 "「样式 + 直接格式」快照（🔒 不可删除，仅作提示；"
                 "使用次数 = 该格式组合在文档中出现的段落数）。"
             )
-        h = st.columns([3.2, 1.8, 1.0, 3.0])
-        h[0].markdown("**样式名称**")
-        h[1].markdown("**使用情况**")
-        h[2].markdown("**使用次数**")
-        h[3].markdown("**操作**")
 
-        for s in styles:
-            sid = s["style_id"]
-            is_snapshot = bool(s.get("snapshot"))
-            c_name, c_status, c_count, c_action = st.columns([3.2, 1.8, 1.0, 3.0])
-            with c_name:
-                if is_snapshot:
-                    st.markdown(f"🔒 {s['name']}")
-                else:
-                    lock = "🔒" if s["protected"] else ""
-                    st.markdown(f"{lock} {s['name'] or sid}")
-            with c_status:
-                # 与内置样式同一套写法：先给「使用 / 未使用」，再用括号注明条目种类
-                status = "使用" if s["usage_count"] > 0 else "未使用"
-                if is_snapshot:
-                    status += "（快照）"
-                elif s["builtin"]:
-                    status += "（内置）"
-                st.caption(status)
-            with c_count:
-                st.caption(str(s["usage_count"]))
-            with c_action:
-                if is_snapshot:
-                    # 快照是「样式 + 直接格式」的组合，不是文档里的真实样式，没有 styleId 可删
-                    st.caption("不可删除")
-                    delete_map[sid] = False
-                else:
-                    action = st.radio(
-                        "操作",
-                        options=["保留", "删除"],
-                        index=1 if delete_map.get(sid, False) else 0,
-                        horizontal=True,
-                        key=f"sc_action_{sid}",
-                        label_visibility="collapsed",
-                        disabled=s["protected"],
-                    )
-                    if s["protected"]:
+        # [2026-12-09] 「显示保留样式」只筛显示，不碰 delete_map：
+        # 精简范围仍由用户此前逐行选的保留/删除决定，勾选后点「开始精简」结果不变。
+        show_kept_only = st.checkbox(
+            "显示保留样式",
+            key="sc_show_kept_only",
+            help="勾选后清单只显示操作为「保留」的样式；快照「不可删除」不显示。"
+                 "只影响显示，不改变实际精简范围。",
+        )
+        visible_styles = visible_styles_when_kept_only(styles, delete_map, show_kept_only)
+        if show_kept_only:
+            st.caption(
+                "已勾选「显示保留样式」：仅显示操作为「保留」的样式；"
+                "快照「不可删除」不显示，实际精简范围不变。"
+            )
+
+        if show_kept_only and not visible_styles:
+            st.info("当前没有操作为「保留」的样式；取消勾选可查看全部样式。")
+        else:
+            h = st.columns([3.2, 1.8, 1.0, 3.0])
+            h[0].markdown("**样式名称**")
+            h[1].markdown("**使用情况**")
+            h[2].markdown("**使用次数**")
+            h[3].markdown("**操作**")
+
+            for s in visible_styles:
+                sid = s["style_id"]
+                is_snapshot = bool(s.get("snapshot"))
+                c_name, c_status, c_count, c_action = st.columns([3.2, 1.8, 1.0, 3.0])
+                with c_name:
+                    if is_snapshot:
+                        st.markdown(f"🔒 {s['name']}")
+                    else:
+                        lock = "🔒" if s["protected"] else ""
+                        style_type = s.get("type") or "段落"
+                        tag = "" if style_type == "段落" else f"〔{style_type}〕"
+                        st.markdown(f"{lock} {s['name'] or sid}{tag}")
+                with c_status:
+                    # 与内置样式同一套写法：先给「使用 / 未使用」，再用括号注明条目种类
+                    status = "使用" if s["usage_count"] > 0 else "未使用"
+                    if is_snapshot:
+                        status += "（快照）"
+                    elif s["builtin"]:
+                        status += "（内置）"
+                    st.caption(status)
+                with c_count:
+                    st.caption(str(s["usage_count"]))
+                with c_action:
+                    if is_snapshot:
+                        # 快照是「样式 + 直接格式」的组合，不是文档里的真实样式，没有 styleId 可删
+                        st.caption("不可删除")
                         delete_map[sid] = False
                     else:
-                        delete_map[sid] = (action == "删除")
+                        action = st.radio(
+                            "操作",
+                            options=["保留", "删除"],
+                            index=1 if delete_map.get(sid, False) else 0,
+                            horizontal=True,
+                            key=f"sc_action_{sid}",
+                            label_visibility="collapsed",
+                            disabled=s["protected"],
+                        )
+                        if s["protected"]:
+                            delete_map[sid] = False
+                        else:
+                            delete_map[sid] = (action == "删除")
     else:
         st.caption(f"将删除全部未使用且非最小保留的样式，共 {cleanable} 个。")
