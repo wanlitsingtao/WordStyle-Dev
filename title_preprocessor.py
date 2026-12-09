@@ -1665,6 +1665,34 @@ class TitlePreprocessor:
         TitlePreprocessor._set_outline_level(paragraph, level)
 
     @staticmethod
+    def _apply_outline_level_only(doc, paragraph, level: int) -> None:
+        """只设大纲级别、不套 Heading 样式（2026-12-09「统一为大纲级别」模式）。
+
+        为什么需要独立函数：用户要另一种输出形态——所有标题按逻辑层级写成
+        「Normal 样式 + w:outlineLvl=N」，视觉格式（字体/字号）保持原样，
+        只有大纲视图/导航窗格层级正确。与 `_apply_heading_style` 的区别仅在
+        样式：这里强制回 Normal（若原本是 Heading 样式就降级），级别照设。
+
+        注意：单独的大纲级别目录抓不到（目录按 Heading 样式抓），这是该模式
+        的已知取舍，用户明确接受。
+        """
+        applied = False
+        try:
+            paragraph.style = doc.styles['Normal']
+            applied = True
+        except Exception:
+            applied = False
+        if not applied:
+            # 回退：删掉 pStyle，回到文档默认样式（通常就是正文）
+            pPr = paragraph._p.find(qn('w:pPr'))
+            if pPr is not None:
+                pStyle = pPr.find(qn('w:pStyle'))
+                if pStyle is not None:
+                    pPr.remove(pStyle)
+        # 段落级 outlineLvl 覆盖样式自带的级别
+        TitlePreprocessor._set_outline_level(paragraph, level)
+
+    @staticmethod
     def _suppress_auto_numbering(paragraph) -> None:
         """关闭段落继承/自带的 Word 自动编号（w:numId=0）。
 
@@ -1774,7 +1802,8 @@ class TitlePreprocessor:
 
     @staticmethod
     def apply_changes(docx_file, output_file, changes: List[Dict],
-                      progress_callback=None) -> Dict[str, int]:
+                      progress_callback=None,
+                      title_mode: str = 'heading') -> Dict[str, int]:
         """按「每条一个动作」修改文档：转标题 / 降为正文（保持不动直接跳过）。
 
         Args:
@@ -1786,6 +1815,10 @@ class TitlePreprocessor:
                  "new_number": str,     # heading 可选：改写正文里的编号
                  "body_style": str}     # demote 可选：改用的正文样式名
             progress_callback: 可选，progress_callback(done, total)。
+            title_mode: 'heading'（默认，套 Heading N + 大纲级别）或
+                'outline'（只设大纲级别、保留 Normal 样式）。2026-12-09
+                用户要求「统一输出形式」的两种互斥模式；只作用于 heading 动作，
+                demote 不受影响。两种模式都关自动编号、都把编号写进正文。
 
         Returns:
             {"heading": n, "demote": m, "keep": 0} —— 各动作实际执行条数。
@@ -1810,7 +1843,11 @@ class TitlePreprocessor:
                 level = int(change.get("target_level") or 0)
                 if not 1 <= level <= TitlePreprocessor.MAX_LEVEL:
                     continue
-                TitlePreprocessor._apply_heading_style(doc, para, level)
+                if title_mode == 'outline':
+                    # 「统一为大纲级别」：Normal 样式 + 大纲级别，不动视觉格式
+                    TitlePreprocessor._apply_outline_level_only(doc, para, level)
+                else:
+                    TitlePreprocessor._apply_heading_style(doc, para, level)
                 # 先关自动编号，再改正文编号：两步互不依赖，但顺序固定便于排查
                 TitlePreprocessor._suppress_auto_numbering(para)
                 new_number = str(change.get("new_number") or "").strip()

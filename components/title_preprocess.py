@@ -32,7 +32,7 @@ logger = logging.getLogger('WordStyle')
 
 # 识别引擎版本：参与结果缓存签名。识别规则一变就改这里，旧缓存自动失效，
 # 避免界面还显示上一版规则的结果（2026-11-05 起沿用这个约定）。
-_ENGINE_VER = '2026-12-09-num-break-v7'
+_ENGINE_VER = '2026-12-09-unify-mode-v8'
 
 # 标题文字长度过滤的默认阈值（用户 2026-11-06 指定：默认 20 字符）。
 DEFAULT_MAX_TITLE_CHARS = 20
@@ -46,6 +46,13 @@ DEFAULT_MAX_TITLE_CHARS = 20
 PAGE_SIZE_OPTIONS = [20, 50, 100, 200, 0]
 PAGE_ALL = 0
 DEFAULT_PAGE_SIZE = 50
+
+# 「统一输出形式」两个互斥复选框（2026-12-09 用户改版）：默认都不勾，
+# 勾一个自动取消另一个。取消全部 → 恢复解析后的默认勾选状态。
+_UNIFY_HEADING = '统一为标题样式'
+_UNIFY_OUTLINE = '统一为大纲级别'
+_KEY_UNIFY_HEADING = 'to_unify_heading'
+_KEY_UNIFY_OUTLINE = 'to_unify_outline'
 
 
 def _page_size_label(n: int) -> str:
@@ -329,19 +336,21 @@ def render_title_preprocess():
     勾选/改编号/切页/筛选只重跑本区块，不再重跑侧边栏、页面标题、JS 注入和另外两个
     标签页的组件。上传控件也放在 fragment 内 —— 换文档只影响本工具。
     """
-    st.markdown(
-        "一次扫描把文档里的标题候选**全部分类**，再由你决定怎么处理："
-        "「漏检」是应为标题却没有标题格式的短条目；「正常标题」是已经带 Heading / "
-        "大纲级别的条目；「误套」是套了标题样式但语义是正文的段落；"
-        "「疑似条款」是**带标题编号**（多级，如 5.1.11.2.2）、却没有标题样式也没有"
-        "大纲级别、读起来又像条文的条目——编号形态像标题，所以不能埋进正文条款，"
-        "可单独筛选出来逐条确认（同父级编号连续、上一条已是疑似条款时，紧跟的短条目"
-        "也归这一类，按同组条款处理）；"
-        "「正文条款」是**不带标题编号**（单级枚举 1)、无编号）的正文长句。"
-        "两者的区别就是**有没有标题编号**；建议都是**保持不动**。"
-        "\n\n**处理方式**：转标题（套 Heading + 关掉 Word 自动编号 + 编号写进正文）、"
-        "降为正文（换回正文样式 + 删大纲级别，保留原编号）、保持不动。"
-    )
+    # 长说明改为「使用说明」折叠（2026-12-09 用户反馈占区域太大），默认收起。
+    with st.expander("📖 使用说明", expanded=False):
+        st.markdown(
+            "一次扫描把文档里的标题候选**全部分类**，再由你决定怎么处理："
+            "「漏检」是应为标题却没有标题格式的短条目；「正常标题」是已经带 Heading / "
+            "大纲级别的条目；「误套」是套了标题样式但语义是正文的段落；"
+            "「疑似条款」是**带标题编号**（多级，如 5.1.11.2.2）、却没有标题样式也没有"
+            "大纲级别、读起来又像条文的条目——编号形态像标题，所以不能埋进正文条款，"
+            "可单独筛选出来逐条确认（同父级编号连续、上一条已是疑似条款时，紧跟的短条目"
+            "也归这一类，按同组条款处理）；"
+            "「正文条款」是**不带标题编号**（单级枚举 1)、无编号）的正文长句。"
+            "两者的区别就是**有没有标题编号**；建议都是**保持不动**。"
+            "\n\n**处理方式**：转标题（套 Heading + 关掉 Word 自动编号 + 编号写进正文）、"
+            "降为正文（换回正文样式 + 删大纲级别，保留原编号）、保持不动。"
+        )
 
     user_id = st.session_state.get('user_id', 'default')
 
@@ -402,6 +411,9 @@ def render_title_preprocess():
         st.session_state["to_show_body"] = False
         st.session_state["to_hide_suspect"] = False
         st.session_state["to_quick"] = True   # 误套默认勾选，开关同步为"已勾"
+        # 统一输出形式：两个复选框默认都不勾（2026-12-09 用户改版）
+        st.session_state[_KEY_UNIFY_HEADING] = False
+        st.session_state[_KEY_UNIFY_OUTLINE] = False
         st.session_state["to_page"] = 0
         st.session_state["to_page_size"] = DEFAULT_PAGE_SIZE
         st.session_state["to_sel_epoch"] = 0
@@ -425,7 +437,10 @@ def render_title_preprocess():
         st.session_state["to_levels"] = list(level_options)
 
     _render_summary(items)
-    sel = _render_filters(items, level_options)
+    # suffix 在父层算一次，供筛选区的快速选择误套与列表/工具区共用，
+    # 保证 checkbox 状态 key 完全一致（哈希是纯函数，各处算结果相同）。
+    suffix = hashlib.md5(str(sig).encode('utf-8')).hexdigest()[:8]
+    sel = _render_filters(items, level_options, suffix)
     selected_levels, only_abnormal, hide_long, max_chars = sel[:4]
     show_body, hide_suspect = sel[4], sel[5]
 
@@ -491,8 +506,12 @@ def _render_summary(items):
                 st.metric(label, counts.get(cat, 0))
 
 
-def _render_filters(items, level_options):
-    """筛选：格式异常 / 标题级别 / 长度上限 / 显示正文条款 / 不显示疑似条款。"""
+def _render_filters(items, level_options, suffix):
+    """筛选：格式异常 / 标题级别 / 长度上限 / 显示正文条款 / 不显示疑似条款。
+
+    另含「快速选择误套」复选框（2026-12-09 用户要求移到「显示正文条款」之下）：
+    它**只**控制误套条目的勾选，不动漏检/正常/疑似/正文，也不改筛选条件。
+    """
     col_abn, col_level = st.columns([1.1, 2.9], vertical_alignment="center")
     with col_abn:
         only_abnormal = st.checkbox(
@@ -574,6 +593,23 @@ def _render_filters(items, level_options):
                  "**默认显示**（先让你看到全貌）；勾上后从列表里过滤掉这一类，"
                  "取消勾选即恢复显示。",
         )
+
+    # 「快速选择“误套”」复选框（2026-12-09 用户要求移到此处，原在工具区）：
+    # 紧跟「显示正文条款」一行之下。**只**控制误套条目的勾选，不动漏检、
+    # 正常标题、疑似条款、正文条款的勾选与处理方式，也不改变上方筛选条件。
+    def _on_quick_change():
+        _apply_misuse_toggle(items, suffix, bool(st.session_state.get("to_quick")))
+
+    st.checkbox(
+        "⚡ 快速选择“误套”（勾选并降为正文）",
+        key="to_quick",
+        on_change=_on_quick_change,
+        help="只控制「误套」这一类：勾上 = 全部误套勾选、处理方式设为「降为正文」"
+             "（默认就勾上，与列表里误套默认选中一致）；"
+             "取消 = 取消全部误套的勾选，便于逐条确认。"
+             "漏检的勾选与目标级别、正常标题 / 疑似条款 / 正文条款一概不受影响；"
+             "也不改变上方筛选条件。",
+    )
 
     return (set(picked or []), only_abnormal, hide_long, int(max_chars),
             show_body, hide_suspect)
@@ -680,9 +716,112 @@ def _apply_misuse_toggle(items, suffix, on: bool):
                        action='降为正文' if on else None)
 
 
+def _is_outline_only(item) -> bool:
+    """「大纲待转样式」判据（纯函数，2026-12-09 用户拍板）：有大纲级别但不是 Heading 样式。
+
+    为什么按这两个字段判，而不是按类别：这类标题在引擎里 category=normal（有大纲级别
+    就算有标题身份），但它们的「标题身份」是假的——只有 w:outlineLvl、样式仍是 Normal，
+    目录抓不到、层级还可能全挤在同一级。用户实测样本里 28 条都是「无样式｜大纲级别 3」，
+    逻辑上却该是 H1/H2。
+
+        · outline_level 有值 → 段落带大纲级别（1-based，9=正文文本但本类候选里没有）
+        · is_heading_style=False → 样式不是 Heading N（真标题样式不在此列，不碰）
+
+    序号层级一律用引擎已算好的 detected_level，不按原大纲级别：1、→H1，1.1→H2。
+    """
+    return bool(item.get('outline_level')) and not item.get('is_heading_style')
+
+
+def _apply_unify_mode(items, suffix, mode: str):
+    """勾「统一为标题样式 / 统一为大纲级别」复选框：批量勾选全部标题并定级。
+
+    用户 2026-12-09 拍板：勾任一项时，不管原来的勾选状态，把所有引擎认定为
+    标题的条目（normal + missing）全部勾选，处理方式设为「转为 H{detected_level}」。
+    真正的样式 vs 大纲级别之分在 apply_changes 的 title_mode 参数里落实，
+    这里只负责"全勾 + 定级"，逐条仍可再微调级别与编号。
+
+    为什么只选 normal + missing：这是引擎认定为标题的两类。疑似条款、
+    正文条款、误套都不是标题（用户明确不参与统一），一概不碰。
+    """
+    _bump_epoch()
+    for it in items:
+        if it['category'] not in (CATEGORY_MISSING, CATEGORY_NORMAL):
+            continue
+        _set_row_state(it['index'], suffix, checked=True,
+                       action=f"转为 H{it['detected_level']}")
+
+
+def _restore_unify(items, suffix):
+    """两个统一复选框都取消 → 标题条目恢复到解析后的默认勾选/动作。
+
+    用户 2026-12-09 明确：取消就是回到「解析后的默认输出」（漏检勾选+转 Hn、
+    正常标题不勾+保持不动）。这是对上一版 radio「切回按逐条设置却什么都不做」
+    的修复——旧行为把 143 条已勾状态原样留着，用户以为没生效。
+
+    只恢复 normal + missing：误套/疑似/正文有自己的开关，统一复选框从不碰它们，
+    取消时也不能顺带重置。
+    """
+    _bump_epoch()
+    for it in items:
+        if it['category'] not in (CATEGORY_MISSING, CATEGORY_NORMAL):
+            continue
+        _set_row_state(it['index'], suffix,
+                       checked=_preset_checked(it, False),
+                       action=_default_action(it))
+
+
 def _render_toolbar(items, rows, sig, temp_path):
     """批量操作 + 快速选择 + 处理按钮。"""
     suffix = hashlib.md5(str(sig).encode('utf-8')).hexdigest()[:8]
+
+    # 「标题输出形式」label + 两个互斥复选框，同一行（2026-12-09 用户改版）：
+    #   · 去掉原 radio 的「按逐条设置」第三态——切回去时旧实现什么都不做，
+    #     导致 143 条已勾状态原样留着（用户实测"切回没变化"）。改成两个复选框
+    #     默认都不勾 = 逐条设置；取消即恢复解析后默认，语义闭环。
+    #   · 两个复选框互斥：勾上 A 时把 B 置否；取消任一个（两个都不勾）时恢复默认。
+    #   · 仅当源文档存在「有大纲级别但非 Heading 样式」的标题时可用，否则灰掉。
+    #   · 勾上即批量勾选所有「正常标题+漏检」并定级 detected_level，仍可逐条微调。
+    has_outline_only = any(_is_outline_only(it) for it in items)
+
+    def _on_unify_heading():
+        if st.session_state.get(_KEY_UNIFY_HEADING):
+            # 勾上「标题样式」→ 互斥关掉「大纲级别」，再批量全勾定级。
+            st.session_state[_KEY_UNIFY_OUTLINE] = False
+            _apply_unify_mode(items, suffix, _UNIFY_HEADING)
+        else:
+            # 取消（两个都不勾）→ 恢复解析后默认。
+            _restore_unify(items, suffix)
+
+    def _on_unify_outline():
+        if st.session_state.get(_KEY_UNIFY_OUTLINE):
+            st.session_state[_KEY_UNIFY_HEADING] = False
+            _apply_unify_mode(items, suffix, _UNIFY_OUTLINE)
+        else:
+            _restore_unify(items, suffix)
+
+    _lbl, _c1, _c2 = st.columns([1.2, 1, 1])
+    with _lbl:
+        st.markdown("**标题输出形式**")
+    with _c1:
+        st.checkbox(
+            "统一为标题样式", key=_KEY_UNIFY_HEADING,
+            on_change=_on_unify_heading,
+            disabled=not has_outline_only,
+            help=("自动勾选所有正常标题与漏检，套 Heading N（目录可抓）。"
+                  "与「统一为大纲级别」互斥；级别按编号逻辑（1、→H1，1.1→H2），"
+                  "仍可逐条微调；取消则恢复默认勾选。"),
+        )
+    with _c2:
+        st.checkbox(
+            "统一为大纲级别", key=_KEY_UNIFY_OUTLINE,
+            on_change=_on_unify_outline,
+            disabled=not has_outline_only,
+            help=("同样全勾，但只设大纲级别、保留原视觉格式"
+                  "（目录抓不到，需按大纲级别生成）。取消则恢复默认勾选。"),
+        )
+
+    # 标题输出形式与下方按钮区之间加分割线（2026-12-09 用户要求）。
+    st.markdown("---")
 
     col_re, col_go = st.columns([1, 2])
     with col_re:
@@ -716,24 +855,14 @@ def _render_toolbar(items, rows, sig, temp_path):
         if st.button("恢复默认勾选", key="to_reset_sel", use_container_width=True):
             # 默认已含误套（2026-11-11），开关同步置勾选状态，避免"显示未勾、实际已勾"。
             st.session_state["to_quick"] = True
+            # 统一输出形式的两个复选框都复位为不勾（2026-12-09），否则会出现
+            # 「复选框勾着统一模式、条目却被重置成逐条默认」的状态不一致。
+            st.session_state[_KEY_UNIFY_HEADING] = False
+            st.session_state[_KEY_UNIFY_OUTLINE] = False
             _apply_preset(items, suffix, True)
             st.rerun(scope="fragment")
 
-    # 「快速选择“误套”」复选框：**只**控制误套条目的勾选（用户 2026-11-11 明确），
-    # 不动漏检、正常标题、疑似条款、正文条款的勾选与处理方式。
-    def _on_quick_change():
-        _apply_misuse_toggle(items, suffix, bool(st.session_state.get("to_quick")))
-
-    st.checkbox(
-        "⚡ 快速选择“误套”（勾选并降为正文）",
-        key="to_quick",
-        on_change=_on_quick_change,
-        help="只控制「误套」这一类：勾上 = 全部误套勾选、处理方式设为「降为正文」"
-             "（默认就勾上，与列表里误套默认选中一致）；"
-             "取消 = 取消全部误套的勾选，便于逐条确认。"
-             "漏检的勾选与目标级别、正常标题 / 疑似条款 / 正文条款一概不受影响；"
-             "也不改变上方筛选条件。",
-    )
+    # 快速选择误套已移到筛选区「显示正文条款」之下（2026-12-09 用户要求）。
 
     if not do_process:
         return
@@ -792,6 +921,10 @@ def _render_toolbar(items, rows, sig, temp_path):
     out_path = str(TEMP_DIR / f"title_organized_{st.session_state.get('user_id', 'default')}.docx")
     # 文件名要在主线程取出：后台线程里读 st.session_state 拿不到会话上下文。
     source_name = getattr(st.session_state.get("title_organize_uploader"), "name", "source.docx")
+    # 统一输出形式：在主线程取值（后台线程读不到 session_state），映射成引擎的
+    # title_mode。两个复选框互斥，只有「统一为大纲级别」勾上才传 outline。
+    title_mode = ('outline' if st.session_state.get(_KEY_UNIFY_OUTLINE)
+                  else 'heading')
     gen = _title_task.start(len(changes))
 
     def _work():
@@ -800,7 +933,8 @@ def _render_toolbar(items, rows, sig, temp_path):
                 _title_task.update(gen, done, total)
 
             summary = TitlePreprocessor.apply_changes(
-                temp_path, out_path, changes, progress_callback=_on_progress)
+                temp_path, out_path, changes, progress_callback=_on_progress,
+                title_mode=title_mode)
             _title_task.finish(gen, result={
                 "path": out_path,
                 "name": f"标题整理_{source_name}",
